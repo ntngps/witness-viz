@@ -400,26 +400,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                     // 5. If the drone is moving, apply the complex math!
                     if (abs(curFwd) > 0.0001f || abs(curRight) > 0.0001f || abs(curUp) > 0.0001f) {
 
-                        // A. Get the camera's rotation so we know which way we are looking
-                        auto camQuat = g_trainer->GetCameraAngle();
-                        float qx = camQuat[0], qy = camQuat[1], qz = camQuat[2], qw = camQuat[3];
+                        // A. Get the camera's rotation so we know which way we are looking.
+                        // The game stores it as two angles in radians: [0] = yaw (heading in the
+                        // X/Y plane, atan2(dy, dx)) and [1] = pitch (up/down, positive = up, Z is up).
+                        // This is the same layout SnapToPoint writes and the keyframes use.
+                        // (It is NOT a quaternion -- reading it as one made the movement direction
+                        // depend on which way the camera faced.)
+                        auto camAng = g_trainer->GetCameraAng();
+                        float yaw = camAng[0], pitch = camAng[1];
 
-                        // B. Convert the Quaternion into Forward and Right directional vectors
-                        float fwdX = 2.0f * (qx * qz + qw * qy);
-                        float fwdY = 2.0f * (qy * qz - qw * qx);
-                        float fwdZ = 1.0f - 2.0f * (qx * qx + qy * qy);
+                        // B. Forward follows the full look direction (like noclip W/S);
+                        // right is horizontal, perpendicular to the heading (like noclip A/D).
+                        float fwdX = cos(pitch) * cos(yaw);
+                        float fwdY = cos(pitch) * sin(yaw);
+                        float fwdZ = sin(pitch);
 
-                        float rightX = 1.0f - 2.0f * (qy * qy + qz * qz);
-                        float rightY = 2.0f * (qx * qy + qw * qz);
-                        float rightZ = 2.0f * (qx * qz - qw * qy);
+                        float rightX = sin(yaw);
+                        float rightY = -cos(yaw);
 
-                        // C. Map our local momentum into 3D World Space!
+                        // C. Map our local momentum into 3D World Space.
+                        // Strafing stays level; up/down (numpad 8/2) is straight up/down in the world.
                         float worldVelX = (curFwd * fwdX) + (curRight * rightX);
                         float worldVelY = (curFwd * fwdY) + (curRight * rightY);
-
-                        // For cinematic drones, Z (Up/Down) is usually locked to global gravity, 
-                        // so we don't mix it with the camera's pitch to keep the horizon stable!
-                        float worldVelZ = (curFwd * fwdZ) + (curRight * rightZ) + curUp;
+                        float worldVelZ = (curFwd * fwdZ) + curUp;
 
                         // D. Apply the final movement safely
                         auto pos = g_trainer->GetCameraPos();
