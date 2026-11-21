@@ -61,6 +61,9 @@ private:
         "keyframe_add: Control-Plus\n"
         "keyframe_remove: Control-Minus\n"
         "keyframe_prev: Control-2\n"
-        "keyframe_next: Control-3\n";
+        "keyframe_next: Control-3\n"
+        "dolly_mark_subject: Control-4\n"
+        "dolly_zoom: Control-5\n"
+        "dolly_back: Control-6\n";
         // "toggle_lights: F5\n";
 };

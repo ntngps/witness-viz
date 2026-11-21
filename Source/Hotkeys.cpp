@@ -39,6 +39,9 @@ Hotkeys::Hotkeys() {
     setDefault("keyframe_remove", MASK_CONTROL | VK_OEM_MINUS);
     setDefault("keyframe_prev",   MASK_CONTROL | '2');
     setDefault("keyframe_next",   MASK_CONTROL | '3');
+    setDefault("dolly_mark_subject", MASK_CONTROL | '4');
+    setDefault("dolly_zoom",      MASK_CONTROL | '5');
+    setDefault("dolly_back",      MASK_CONTROL | '6');
 
     // Can't be changed, used to signal 'end of hold'
     _hotkeyNames["key_released"] = KEYCODE_RELEASE;
@@ -163,6 +166,9 @@ bool Hotkeys::ParseHotkeyFile() {
         {"keyframe_remove", "Control-Minus"},
         {"keyframe_prev",   "Control-2"},
         {"keyframe_next",   "Control-3"},
+        {"dolly_mark_subject", "Control-4"},
+        {"dolly_zoom",      "Control-5"},
+        {"dolly_back",      "Control-6"},
     };
     bool needsAppend = false;
     for (const auto& e : kNewEntries)

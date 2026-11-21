@@ -7,6 +7,8 @@
 #include "Trainer.h"
 #include "Hotkeys.h"
 
+#include <atomic>
+#include <chrono>
 #include <mutex>
 #include <unordered_set>
 
@@ -44,7 +46,14 @@
 #define KEYFRAME_REMOVE_SEL 0x435
 #define EASING_SPEED        0x436
 #define KEYFRAME_LIST       0x437
+#define DOLLY_MARK          0x438
+#define DOLLY_START         0x439
+#define DOLLY_BACK          0x43A
+#define DOLLY_END_FOV       0x43B
+#define DOLLY_SECONDS       0x43C
 #define KEYFRAME_REFRESH    (WM_APP + 1)
+#define DOLLY_STATUS        (WM_APP + 2)
+#define DOLLY_DONE          (WM_APP + 3)
 
 // BUGS:
 // - Changing from old ver to new ver can set FOV = 0?
@@ -98,6 +107,19 @@ float g_lerpT = 0.0f;
 std::mutex g_keyframeMutex;
 HWND g_keyframeList = nullptr;
 HWND g_easingSpeed = nullptr;
+
+// --- DOLLY ZOOM ---
+// The camera slides along its view direction while the FOV changes so that
+// (distance to subject) * tan(FOV / 2) stays constant: the subject's depth plane holds still
+// on screen while the background stretches or squashes around it.
+std::mutex g_dollyMutex;                 // guards the three values below
+std::vector<float> g_dollySubject;       // empty until the user marks a subject
+float g_dollyReturnFov = 0.0f;           // FOV the last forward dolly started at (for "Dolly Back")
+std::wstring g_dollyStatusText;          // shown in g_dollyStatus by the UI thread (DOLLY_STATUS)
+std::atomic<bool> g_dollyRunning = false; // cleared on the UI thread by DOLLY_DONE, see there
+std::atomic<bool> g_dollyCancel = false;
+std::atomic<float> g_dollyLastFov = 0.0f; // last FOV the dolly wrote, copied into the FOV field when it ends
+HWND g_dollyEndFov = nullptr, g_dollySeconds = nullptr, g_dollyStatus = nullptr;
 
 int previousPanel = -1;
 std::vector<float> previousPanelStart;
@@ -262,6 +284,150 @@ void LaunchSteamGame(int gameId) {
     ShellExecuteA(g_hwnd, "open", steamUrl.c_str(), NULL, NULL, SW_SHOWDEFAULT);
 }
 
+// --- DOLLY ZOOM ---
+// These can be called from the UI thread (heartbeat hotkey poll) or a command thread (buttons),
+// so they never touch controls directly: status text goes through DOLLY_STATUS to the UI thread.
+void SetDollyStatus(const std::wstring& text) {
+    {
+        std::lock_guard<std::mutex> lock(g_dollyMutex);
+        g_dollyStatusText = text;
+    }
+    PostMessage(g_hwnd, DOLLY_STATUS, 0, 0);
+}
+
+void MarkDollySubject(const std::shared_ptr<Trainer>& trainer) {
+    if (!trainer) return;
+    auto pos = trainer->GetCameraPos();
+    {
+        std::lock_guard<std::mutex> lock(g_dollyMutex);
+        g_dollySubject = pos;
+    }
+    MessageBeep(MB_OK); // audible confirmation, since the game is usually fullscreen
+    SetDollyStatus(L"Subject marked");
+}
+
+// goBack = false: dolly from the current FOV to the End FOV field.
+// goBack = true:  dolly back to the FOV the last forward dolly started from.
+// Pressing either while a dolly is running stops it where it is.
+void StartDolly(const std::shared_ptr<Trainer>& trainer, bool goBack) {
+    if (!trainer) return;
+    if (g_dollyRunning.exchange(true)) {
+        g_dollyCancel = true;
+        return;
+    }
+    auto fail = [](const std::wstring& message) {
+        g_dollyRunning = false;
+        MessageBeep(MB_ICONHAND);
+        SetDollyStatus(message);
+    };
+
+    if (!IsDlgButtonChecked(g_hwnd, NOCLIP_ENABLED)) return fail(L"Turn on noclip first");
+
+    std::vector<float> subject;
+    float targetFov = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(g_dollyMutex);
+        subject = g_dollySubject;
+        if (goBack) targetFov = g_dollyReturnFov;
+    }
+    if (subject.size() != 3) return fail(L"Mark a subject first (Ctrl+4)");
+    if (goBack) {
+        if (targetFov <= 0.0f) return fail(L"Nothing to go back to yet");
+    } else {
+        targetFov = GetWindowFloat(g_dollyEndFov);
+        if (targetFov < 1.0f || targetFov > 170.0f) return fail(L"End FOV must be 1 to 170");
+    }
+    float seconds = GetWindowFloat(g_dollySeconds);
+    if (seconds <= 0.0f) return fail(L"Seconds must be above 0");
+
+    float startFov = trainer->GetFov();
+    if (startFov <= 0.0f) return fail(L"Couldn't read the game's FOV");
+    auto startPos = trainer->GetCameraPos();
+    auto ang = trainer->GetCameraAng(); // [0] = yaw, [1] = pitch (radians), same as the drone engine
+
+    // Forward (view) direction. The camera slides along this line and never turns.
+    const double fwd[3] = {
+        cos(ang[1]) * cos(ang[0]),
+        cos(ang[1]) * sin(ang[0]),
+        sin(ang[1]),
+    };
+    // Depth of the subject along the view direction. Everything at this depth holds still on screen.
+    const double d0 = (subject[0] - startPos[0]) * fwd[0]
+                    + (subject[1] - startPos[1]) * fwd[1]
+                    + (subject[2] - startPos[2]) * fwd[2];
+    if (d0 < 0.5) return fail(L"Subject is behind or too close");
+
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    const double k  = d0 * tan(startFov * 0.5 * kDegToRad); // half-width of the frame at the subject
+    const double d1 = k / tan(targetFov * 0.5 * kDegToRad);  // subject depth once we reach targetFov
+
+    if (!goBack) {
+        std::lock_guard<std::mutex> lock(g_dollyMutex);
+        g_dollyReturnFov = startFov;
+    }
+    {
+        // A dolly and a keyframe glide would fight over the camera; the newest one wins.
+        std::lock_guard<std::mutex> lock(g_keyframeMutex);
+        g_targetKeyframeIdx = -1;
+    }
+    g_dollyCancel = false;
+    g_dollyLastFov = startFov;
+
+    std::wstring status(64, L'\0');
+    int len = swprintf_s(status.data(), status.size(), L"Dolly: %.1f to %.1f m away", d0, d1);
+    status.resize(len > 0 ? len : 0);
+    SetDollyStatus(status);
+
+    std::thread([trainer, startPos, fwd0 = fwd[0], fwd1 = fwd[1], fwd2 = fwd[2], d0, d1, k, seconds, targetFov] {
+        SetCurrentThreadName(L"Dolly Zoom");
+
+        // The heartbeat only ticks 10x per second, which would make the zoom visibly step.
+        // Instead this thread updates ~500x per second, timed against the real clock.
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+        HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        bool finished = false;
+        while (!g_dollyCancel && trainer->HeartbeatActive()) {
+            {
+                std::lock_guard<std::mutex> lock(g_keyframeMutex);
+                if (g_targetKeyframeIdx >= 0) break; // a keyframe glide took over
+            }
+
+            double u = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / seconds;
+            if (u >= 1.0) { u = 1.0; finished = true; }
+            double s = u * u * (3.0 - 2.0 * u); // smoothstep, same easing as the keyframes
+            double d = d0 + s * (d1 - d0);
+            double fov = finished ? targetFov : 2.0 * atan(k / d) / kDegToRad;
+
+            double travel = d0 - d; // positive = moving toward the subject
+            trainer->SetCameraPos({
+                (float)(startPos[0] + fwd0 * travel),
+                (float)(startPos[1] + fwd1 * travel),
+                (float)(startPos[2] + fwd2 * travel),
+            });
+            trainer->SetFov(fov);
+            g_dollyLastFov = (float)fov;
+
+            if (finished) break;
+            if (timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -20000; // 2 ms, in 100 ns units (negative = relative)
+                SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+                WaitForSingleObject(timer, 10);
+            } else {
+                Sleep(1);
+            }
+        }
+        if (timer) CloseHandle(timer);
+
+        SetDollyStatus(finished ? L"Dolly done" : L"Dolly stopped");
+        PostMessage(g_hwnd, DOLLY_DONE, 0, 0);
+    }).detach();
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
         case WM_DESTROY:
@@ -317,6 +483,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             switch ((ProcStatus)wParam) {
             case ProcStatus::Stopped:
             case ProcStatus::NotRunning:
+                g_dollyCancel = true; // stop writing to a game that's gone
                 // Reset the title & launch text but nothing else (trainer manages itself).
                 SetStringText(g_hwnd, WINDOW_TITLE);
                 SetStringText(g_activateGame, L"Launch game");
@@ -371,7 +538,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
                 // --- OMNI-DIRECTIONAL CINEMATIC DRONE ENGINE ---
 
-                if (IsDlgButtonChecked(hwnd, NOCLIP_SMOOTHING) && g_targetKeyframeIdx < 0) {
+                if (IsDlgButtonChecked(hwnd, NOCLIP_SMOOTHING) && g_targetKeyframeIdx < 0 && !g_dollyRunning) {
                     // 1. Read Drone Inputs (Mapped to I, J, K, L so we don't fight the game's WASD!)
                     bool fwdHeld = GetAsyncKeyState('I') & 0x8000;
                     bool backHeld = GetAsyncKeyState('K') & 0x8000;
@@ -522,6 +689,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                     s_prevNextKf   = nextKf;
                 }
 
+                // --- DOLLY ZOOM HOTKEYS (polled, for the same reasons as the keyframe keys above) ---
+                if (IsDlgButtonChecked(hwnd, NOCLIP_ENABLED) && g_hwnd != GetForegroundWindow()) {
+                    static bool s_prevMark = false, s_prevDolly = false, s_prevBack = false;
+
+                    bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                    bool mark  = ctrl && (GetAsyncKeyState('4') & 0x8000) != 0;
+                    bool dolly = ctrl && (GetAsyncKeyState('5') & 0x8000) != 0;
+                    bool back  = ctrl && (GetAsyncKeyState('6') & 0x8000) != 0;
+
+                    if (mark  && !s_prevMark)  MarkDollySubject(g_trainer);
+                    if (dolly && !s_prevDolly) StartDolly(g_trainer, false);
+                    if (back  && !s_prevBack)  StartDolly(g_trainer, true);
+
+                    s_prevMark  = mark;
+                    s_prevDolly = dolly;
+                    s_prevBack  = back;
+                }
+                // Turning noclip off mid-dolly stops it (the camera can't be moved without noclip).
+                if (g_dollyRunning && !IsDlgButtonChecked(hwnd, NOCLIP_ENABLED)) g_dollyCancel = true;
+
                 // --- CAMERA KEYFRAME ANIMATION ---
                 if (g_targetKeyframeIdx >= 0 && IsDlgButtonChecked(hwnd, NOCLIP_ENABLED)) {
                     Keyframe targetKf;
@@ -625,7 +812,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 // If we are the foreground window, set FOV. Otherwise, read FOV.
                 // Guard against 0/negative: a transient failed memory read returns 0, and an
                 // empty text box parses as 0 -- neither should ever be pushed into the game.
-                if (g_hwnd == GetForegroundWindow()) {
+                // While a dolly zoom runs, it owns the FOV: only read it (DOLLY_DONE syncs the final value).
+                if (g_hwnd == GetForegroundWindow() && !g_dollyRunning) {
                     float fov = GetWindowFloat(g_fovCurrent);
                     if (fov > 0.0f) g_trainer->SetFov(fov);
                 } else {
@@ -654,6 +842,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             return 0;
         case KEYFRAME_REFRESH:
             RefreshKeyframeList();
+            return 0;
+        case DOLLY_STATUS:
+        {
+            std::wstring text;
+            {
+                std::lock_guard<std::mutex> lock(g_dollyMutex);
+                text = g_dollyStatusText;
+            }
+            SetStringText(g_dollyStatus, text);
+            return 0;
+        }
+        case DOLLY_DONE:
+            // Put the final FOV in the FOV field *before* clearing g_dollyRunning. Otherwise, if this
+            // window has focus, the heartbeat's FOV sync would push the stale field value into the game.
+            if (g_dollyLastFov > 0.0f) SetFloatText(g_fovCurrent, g_dollyLastFov);
+            g_dollyRunning = false;
             return 0;
         case WM_COMMAND:
             break; // LOWORD(wParam) contains the actual command, handled below
@@ -816,6 +1020,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             // Read directly in heartbeat; no action needed here.
         } else if (command == KEYFRAME_LIST) {
             // Listbox selection change notification; no action needed.
+        } else if (command == DOLLY_MARK) {
+            MarkDollySubject(trainer);
+        } else if (command == DOLLY_START) {
+            StartDolly(trainer, false);
+        } else if (command == DOLLY_BACK) {
+            StartDolly(trainer, true);
         }
     });
     t.detach();
@@ -1014,6 +1224,11 @@ SIZE CreateComponents() {
     refRow(L"Ctrl + =",   L"Add keyframe");
     refRow(L"Ctrl + -",   L"Remove last");
     refRow(L"Ctrl + 2 / 3", L"Previous / next");
+    y += 6;
+    refHeader(L"Dolly zoom keys (noclip on):");
+    refRow(L"Ctrl + 4",   L"Mark subject");
+    refRow(L"Ctrl + 5",   L"Dolly / stop");
+    refRow(L"Ctrl + 6",   L"Dolly back / stop");
 
 #if _DEBUG
     y += kSectionGap;
@@ -1085,6 +1300,29 @@ SIZE CreateComponents() {
     CreateButton(x, y, kRemoveSelWidth, L"Remove Selected", KEYFRAME_REMOVE_SEL, "keyframe_remove_selected");
     y -= 30; // same row
     CreateButton(x + kRemoveSelWidth + kThirdGap, y, kRemoveLastWidth, L"Remove Last", KEYFRAME_REMOVE, "keyframe_remove");
+
+    // --- DOLLY ZOOM ---
+    y += kSectionGap;
+    CreateLabel(x, y, kColWidth, L"Dolly Zoom:");
+    y += 22;
+
+    CreateLabel(x, y + 5, kFieldX, L"End FOV");
+    g_dollyEndFov = CreateText(x + kFieldX, y, kColWidth - kFieldX, L"40", DOLLY_END_FOV);
+    CreateLabel(x, y + 5, kFieldX, L"Seconds");
+    g_dollySeconds = CreateText(x + kFieldX, y, kColWidth - kFieldX, L"4", DOLLY_SECONDS);
+
+    // Mark Subject | Dolly | Back -- "Mark Subject" is sized like "Remove Last" so its label fits,
+    // and the two short buttons split the rest, with the same 5px gaps as the keyframe rows.
+    constexpr int kMarkWidth  = 100;
+    constexpr int kDollyWidth = (kColWidth - kMarkWidth - 2 * kThirdGap) / 2;
+    CreateButton(x, y, kMarkWidth, L"Mark Subject", DOLLY_MARK, "dolly_mark_subject");
+    y -= 30; // same row
+    CreateButton(x + kMarkWidth + kThirdGap, y, kDollyWidth, L"Dolly", DOLLY_START, "dolly_zoom");
+    y -= 30; // same row
+    CreateButton(x + kMarkWidth + kDollyWidth + 2 * kThirdGap, y, kColWidth - kMarkWidth - kDollyWidth - 2 * kThirdGap, L"Back", DOLLY_BACK, "dolly_back");
+
+    g_dollyStatus = CreateLabel(x, y, kColWidth, L"Mark a subject to begin");
+    y += 20;
 
 #ifdef _DEBUG
     y += kSectionGap;
