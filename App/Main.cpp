@@ -168,8 +168,10 @@ float GetWindowFloat(HWND hwnd) {
 }
 
 void RefreshKeyframeList() {
-    SendMessage(g_keyframeList, LB_RESETCONTENT, 0, 0);
+    // Hold the lock across the reset AND repopulation so a command thread can't
+    // mutate g_keyframes between the two.
     std::lock_guard<std::mutex> lock(g_keyframeMutex);
+    SendMessage(g_keyframeList, LB_RESETCONTENT, 0, 0);
     for (int i = 0; i < (int)g_keyframes.size(); i++) {
         const auto& kf = g_keyframes[i];
         std::wstring entry(80, L'\0');
@@ -433,7 +435,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 // --- KEYFRAME HOTKEYS (polled via GetAsyncKeyState, same pattern as drone engine) ---
                 // The hook-based hotkey system requires the trainer window to be in focus or
                 // g_witnessProc->IsForeground() to succeed. GetAsyncKeyState always works.
-                if (IsDlgButtonChecked(hwnd, NOCLIP_ENABLED)) {
+                // When the trainer window IS focused, the keyboard hook already handles these
+                // hotkeys -- skip the poll so one keypress doesn't act twice.
+                if (IsDlgButtonChecked(hwnd, NOCLIP_ENABLED) && g_hwnd != GetForegroundWindow()) {
                     static bool s_prevAddKf = false, s_prevRemoveKf = false;
                     static bool s_prevPrevKf = false, s_prevNextKf = false;
 
@@ -668,6 +672,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         else if (command == OPEN_CONSOLE)       trainer->SetConsoleOpen(ToggleOptionAndReturnNewState(OPEN_CONSOLE));
         else if (command == EP_OVERLAY)         trainer->SetEPOverlay(ToggleOptionAndReturnNewState(EP_OVERLAY));
         else if (command == CLAMP_AIM)          trainer->ClampAimingPhi(ToggleOptionAndReturnNewState(CLAMP_AIM));
+        else if (command == NOCLIP_SMOOTHING)   ToggleOptionAndReturnNewState(NOCLIP_SMOOTHING); // read each heartbeat by the drone engine
         else if (command == NOCLIP_ENABLED) {
             // Fix up the player position when exiting noclip
             if (IsDlgButtonChecked(g_hwnd, NOCLIP_ENABLED)) {
@@ -922,164 +927,173 @@ HWND CreateDropdown(int& x, int y, int width, const std::vector<std::wstring>& o
     return hwnd;
 }
 
-void CreateComponents() {
-    // Column 1
-    int x = 10;
-    int y = 10;
+// Builds every control on a two-column grid and returns the client-area size needed to fit them,
+// so the window can be sized to its contents instead of hand-tuned dimensions.
+// Row heights come from the helpers: buttons and text fields are 26px tall on a 30px pitch,
+// checkbox rows are on a 20px pitch.
+SIZE CreateComponents() {
+    constexpr int kMargin     = 10;  // outer margin on all four sides
+    constexpr int kColWidth   = 230; // width of each column
+    constexpr int kGutter     = 30;  // space between the two columns
+    constexpr int kSectionGap = 10;  // extra space between groups of related controls
+    constexpr int kButtonGap  = 10;  // space between side-by-side buttons
+    constexpr int kHalfWidth  = (kColWidth - kButtonGap) / 2; // two buttons sharing a row
+    constexpr int kFieldX     = 95;  // a text field's offset from its row label
+    constexpr int kListHeight = 150; // keyframe list
 
-    CreateLabelAndCheckbox(x, y, 100, L"Noclip Enabled", NOCLIP_ENABLED, "noclip_enabled");
+    // ---------------- Column 1 ----------------
+    int x = kMargin;
+    int y = kMargin;
 
-    // Add this near the other noclip CreateWindow calls in CreateComponents()
-    CreateWindow(L"BUTTON", L"Cinematic Z-Smoothing",
-        WS_VISIBLE | WS_CHILD | BS_AUTOCHECKBOX,
-        10, 50, 180, 20, // X, Y, Width, Height (Adjust Y if it overlaps!)
-        g_hwnd, (HMENU)NOCLIP_SMOOTHING, g_hInstance, NULL);
+    CreateLabelAndCheckbox(x, y, kColWidth - 20, L"Noclip Enabled", NOCLIP_ENABLED, "noclip_enabled");
+    CreateLabelAndCheckbox(x, y, kColWidth - 20, L"Cinematic Z-Smoothing", NOCLIP_SMOOTHING, "cinematic_smoothing");
+    y += 4; // breathing room between the checkbox rows and the button row
 
-    g_flyUp = CreateButton(x, y, 70, L"Fly up", NOCLIP_UP, "fly_up");
+    g_flyUp = CreateButton(x, y, kHalfWidth, L"Fly up", NOCLIP_UP, "fly_up");
     EnableWindow(g_flyUp, false);
-    y -= 30;
-    g_flyDown = CreateButton(x + 80, y, 70, L"Fly down", NOCLIP_DOWN, "fly_down");
+    y -= 30; // same row
+    g_flyDown = CreateButton(x + kHalfWidth + kButtonGap, y, kHalfWidth, L"Fly down", NOCLIP_DOWN, "fly_down");
     EnableWindow(g_flyDown, false);
+    y += kSectionGap;
 
-    CreateLabel(x, y + 4, 100, L"Noclip Speed");
-    g_noclipSpeed = CreateText(100, y, 130, L"10", NOCLIP_SPEED);
+    CreateLabel(x, y + 5, kFieldX, L"Noclip Speed");
+    g_noclipSpeed = CreateText(x + kFieldX, y, kColWidth - kFieldX, L"10", NOCLIP_SPEED);
 
-    CreateLabel(x, y + 4, 100, L"Sprint Speed");
-    g_sprintSpeed = CreateText(100, y, 130, L"2", SPRINT_SPEED);
+    CreateLabel(x, y + 5, kFieldX, L"Sprint Speed");
+    g_sprintSpeed = CreateText(x + kFieldX, y, kColWidth - kFieldX, L"2", SPRINT_SPEED);
 
-    CreateLabel(x, y + 4, 100, L"Field of View");
-    g_fovCurrent = CreateText(100, y, 130, L"100", FOV_CURRENT);
+    CreateLabel(x, y + 5, kFieldX, L"Field of View");
+    g_fovCurrent = CreateText(x + kFieldX, y, kColWidth - kFieldX, L"100", FOV_CURRENT);
+    y += kSectionGap;
 
-    auto [_, canSave] = CreateLabelAndCheckbox(x, y, 185, L"Can save the game", CAN_SAVE, "can_save_game");
+    auto [_, canSave] = CreateLabelAndCheckbox(x, y, kColWidth - 20, L"Can save the game", CAN_SAVE, "can_save_game");
     g_canSave = canSave;
     CheckDlgButton(g_hwnd, CAN_SAVE, true);
 
-    CreateLabelAndCheckbox(x, y, 185, L"Random Doors Practice", DOORS_PRACTICE, "doors_practice");
-
-    CreateLabelAndCheckbox(x, y, 185, L"Disable Challenge time limit", INFINITE_CHALLENGE, "challenge_timer");
-
-    CreateLabelAndCheckbox(x, y, 185, L"Open the Console", OPEN_CONSOLE, "open_console");
-
-    CreateLabelAndCheckbox(x, y, 185, L"Show Entity Solvability", EP_OVERLAY, "ep_overlay");
-
-    CreateLabelAndCheckbox(x, y, 185, L"Enable vertical aim limit", CLAMP_AIM, "clamp_aim");
+    CreateLabelAndCheckbox(x, y, kColWidth - 20, L"Random Doors Practice", DOORS_PRACTICE, "doors_practice");
+    CreateLabelAndCheckbox(x, y, kColWidth - 20, L"Disable Challenge time limit", INFINITE_CHALLENGE, "challenge_timer");
+    CreateLabelAndCheckbox(x, y, kColWidth - 20, L"Open the Console", OPEN_CONSOLE, "open_console");
+    CreateLabelAndCheckbox(x, y, kColWidth - 20, L"Show Entity Solvability", EP_OVERLAY, "ep_overlay");
+    CreateLabelAndCheckbox(x, y, kColWidth - 20, L"Enable vertical aim limit", CLAMP_AIM, "clamp_aim");
     CheckDlgButton(g_hwnd, CLAMP_AIM, true);
+    y += kSectionGap;
 
-    CreateButton(x, y, 110, L"Save Position", SAVE_POS, "save_position");
-    y -= 30;
-    CreateButton(x + 120, y, 110, L"Load Position", LOAD_POS, "load_position");
-    g_currentPos = CreateLabel(x + 5,   y, 110, 80);
-    g_savedPos   = CreateLabel(x + 125, y, 110, 80);
+    CreateButton(x, y, kHalfWidth, L"Save Position", SAVE_POS, "save_position");
+    y -= 30; // same row
+    CreateButton(x + kHalfWidth + kButtonGap, y, kHalfWidth, L"Load Position", LOAD_POS, "load_position");
+    g_currentPos = CreateLabel(x + 5,                           y, kHalfWidth - 5, 80);
+    g_savedPos   = CreateLabel(x + kHalfWidth + kButtonGap + 5, y, kHalfWidth - 5, 80);
     SetPosAndAngText(g_currentPos, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f });
     SetPosAndAngText(g_savedPos,   { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f });
-    y += 90;
+    y += 80;
+
+    // --- HOTKEY QUICK REFERENCE ---
+    // The drone and in-game keyframe keys are polled directly in the heartbeat (not read from
+    // keybinds.txt), so they're fixed. If those keys change in the heartbeat, update them here too.
+    y += kSectionGap;
+    constexpr int kRefLine   = 16; // one line of label text
+    constexpr int kRefIndent = 8;  // key column sits slightly in from its group header
+    auto refHeader = [&](LPCWSTR text) {
+        CreateLabel(x, y, kColWidth, text);
+        y += kRefLine;
+    };
+    auto refRow = [&](LPCWSTR keys, LPCWSTR action) {
+        CreateLabel(x + kRefIndent, y, kFieldX - kRefIndent, keys);
+        CreateLabel(x + kFieldX, y, kColWidth - kFieldX, action); // lines up with the text fields above
+        y += kRefLine;
+    };
+    refHeader(L"Drone keys (Z-Smoothing on):");
+    refRow(L"I / K",      L"Forward / back");
+    refRow(L"J / L",      L"Strafe left / right");
+    refRow(L"Num 8 / 2",  L"Up / down");
+    y += 6; // separate the two groups
+    refHeader(L"Keyframe keys (noclip on):");
+    refRow(L"Ctrl + =",   L"Add keyframe");
+    refRow(L"Ctrl + -",   L"Remove last");
+    refRow(L"Ctrl + 2 / 3", L"Previous / next");
 
 #if _DEBUG
-    g_videoData = CreateLabel(x, y, 250, 100);
+    y += kSectionGap;
+    g_videoData = CreateLabel(x, y, kColWidth, 100);
+    y += 100;
 #endif
+    const int column1Bottom = y;
 
-    // Column 2
-    x = 270;
-    y = 10;
+    // ---------------- Column 2 ----------------
+    x = kMargin + kColWidth + kGutter;
+    y = kMargin;
 
-    g_activateGame = CreateButton(x, y, 200, L"Launch game", ACTIVATE_GAME, "launch_game");
-    CreateButton(x, y, 200, L"Open save folder", OPEN_SAVES, "open_save_folder");
-    CreateButton(x, y, 200, L"Open keybinds file", OPEN_KEYBINDS, "open_keybinds");
+    g_activateGame = CreateButton(x, y, kColWidth, L"Launch game", ACTIVATE_GAME, "launch_game");
+    CreateButton(x, y, kColWidth, L"Open save folder", OPEN_SAVES, "open_save_folder");
+    CreateButton(x, y, kColWidth, L"Open keybinds file", OPEN_KEYBINDS, "open_keybinds");
+    y += kSectionGap;
 
-    g_activePanel = CreateLabel(x, y, 200, L"No active entity");
+    g_activePanel = CreateLabel(x, y, kColWidth, L"No active entity");
+    y += 20;
+    g_panelDist = CreateLabel(x, y, kColWidth, L"");
+    y += 20;
+    g_panelName = CreateLabel(x, y, kColWidth, L"");
+    y += 20;
+    g_panelState = CreateLabel(x, y, kColWidth, L"");
     y += 20;
 
-    g_panelDist = CreateLabel(x, y, 200, L"");
-    y += 20;
-
-    g_panelName = CreateLabel(x, y, 200, L"");
-    y += 20;
-
-    g_panelState = CreateLabel(x, y, 200, L"");
-    y += 20;
-
-    std::tie(g_snapToLabel, g_snapToPanel) = CreateLabelAndCheckbox(x, y, 200, L"Lock view to entity", SNAP_TO_PANEL, "snap_to_panel");
+    std::tie(g_snapToLabel, g_snapToPanel) = CreateLabelAndCheckbox(x, y, kColWidth - 20, L"Lock view to entity", SNAP_TO_PANEL, "snap_to_panel");
     EnableWindow(g_snapToLabel, false);
     EnableWindow(g_snapToPanel, false);
+    y += kSectionGap;
 
-    CreateButton(x, y, 200, L"Show unsolved panels", SHOW_PANELS, "show_unsolved");
-
-    CreateButton(x, y, 200, L"Disable distance gating", DISTANCE_GATING, "distance_gating");
-
-    CreateButton(x, y, 200, L"Open nearby doors", OPEN_DOOR, "open_doors");
+    CreateButton(x, y, kColWidth, L"Show unsolved panels", SHOW_PANELS, "show_unsolved");
+    CreateButton(x, y, kColWidth, L"Disable distance gating", DISTANCE_GATING, "distance_gating");
+    CreateButton(x, y, kColWidth, L"Open nearby doors", OPEN_DOOR, "open_doors");
 
     // Required to 'unselect' any hold-based keybinds
     Hotkeys::Get()->RegisterHotkey("key_released", KEY_RELEASED);
 
     // --- CAMERA KEYFRAME SEQUENCER ---
-    y += 8;
-    CreateLabel(x, y, 220, L"Camera Keyframes:");
+    // Note: non-ASCII characters in string literals must be written as escapes like \x00AB. MSVC
+    // reads these source files as ANSI, so a literal UTF-8 character turns into garbage on screen.
+    y += kSectionGap;
+    CreateLabel(x, y, kColWidth, L"Camera Keyframes:");
     y += 22;
 
-    CreateLabel(x, y + 5, 90, L"Easing Speed");
-    g_easingSpeed = CreateText(x + 95, y, 125, L"1.0", EASING_SPEED);
+    CreateLabel(x, y + 5, kFieldX, L"Easing Speed");
+    g_easingSpeed = CreateText(x + kFieldX, y, kColWidth - kFieldX, L"1.0", EASING_SPEED);
 
-    // Add Keyframe button (has hotkey Ctrl+Shift+Plus)
-    HWND addKfBtn = CreateWindow(L"BUTTON", L"+ Add",
-        WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
-        x, y, 100, 26,
-        g_hwnd, (HMENU)KEYFRAME_ADD, g_hInstance, NULL);
-    Hotkeys::Get()->RegisterHotkey("keyframe_add", KEYFRAME_ADD);
-    {
-        std::wstring tip = Hotkeys::Get()->GetHoverText("keyframe_add");
-        CreateTooltip(addKfBtn, tip.c_str());
-    }
+    // + Add | << Prev | Next >>  -- three buttons across the column
+    constexpr int kThirdGap   = 5;
+    constexpr int kThirdWidth = (kColWidth - 2 * kThirdGap) / 3;
+    CreateButton(x, y, kThirdWidth, L"+ Add", KEYFRAME_ADD, "keyframe_add");
+    y -= 30; // same row
+    CreateButton(x + (kThirdWidth + kThirdGap), y, kThirdWidth, L"\x00AB Prev", KEYFRAME_PREV, "keyframe_prev");
+    y -= 30; // same row
+    CreateButton(x + 2 * (kThirdWidth + kThirdGap), y, kColWidth - 2 * (kThirdWidth + kThirdGap), L"Next \x00BB", KEYFRAME_NEXT, "keyframe_next");
 
-    // Prev / Next keyframe buttons (with hotkeys)
-    HWND prevKfBtn = CreateWindow(L"BUTTON", L"◄ Prev",
-        WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
-        x + 105, y, 55, 26,
-        g_hwnd, (HMENU)KEYFRAME_PREV, g_hInstance, NULL);
-    Hotkeys::Get()->RegisterHotkey("keyframe_prev", KEYFRAME_PREV);
-    {
-        std::wstring tip = Hotkeys::Get()->GetHoverText("keyframe_prev");
-        CreateTooltip(prevKfBtn, tip.c_str());
-    }
-
-    HWND nextKfBtn = CreateWindow(L"BUTTON", L"Next ►",
-        WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
-        x + 163, y, 57, 26,
-        g_hwnd, (HMENU)KEYFRAME_NEXT, g_hInstance, NULL);
-    Hotkeys::Get()->RegisterHotkey("keyframe_next", KEYFRAME_NEXT);
-    {
-        std::wstring tip = Hotkeys::Get()->GetHoverText("keyframe_next");
-        CreateTooltip(nextKfBtn, tip.c_str());
-    }
-    y += 32;
-
-    // Scrollable keyframe list
+    // Scrollable keyframe list. WS_BORDER keeps it visible even while it's empty.
     g_keyframeList = CreateWindow(L"LISTBOX", NULL,
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-        x, y, 195, 150,
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+        x, y, kColWidth, kListHeight,
         g_hwnd, (HMENU)KEYFRAME_LIST, g_hInstance, NULL);
+    y += kListHeight + 4;
 
-    // Remove Selected and Remove Last buttons to the right of the list
-    HWND removeSelBtn = CreateWindow(L"BUTTON", L"− Sel",
-        WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
-        x + 200, y, 50, 26,
-        g_hwnd, (HMENU)KEYFRAME_REMOVE_SEL, g_hInstance, NULL);
-    CreateTooltip(removeSelBtn, L"Remove selected keyframe");
-
-    HWND removeLastBtn = CreateWindow(L"BUTTON", L"− Last",
-        WS_TABSTOP | WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
-        x + 200, y + 30, 50, 26,
-        g_hwnd, (HMENU)KEYFRAME_REMOVE, g_hInstance, NULL);
-    Hotkeys::Get()->RegisterHotkey("keyframe_remove", KEYFRAME_REMOVE);
-    {
-        std::wstring tip = Hotkeys::Get()->GetHoverText("keyframe_remove");
-        CreateTooltip(removeLastBtn, tip.c_str());
-    }
-    y += 155; // advance past keyframe list height
+    // Two buttons sized to their labels ("Remove Selected" is longer), with the same 5px gap as the
+    // + Add / Prev / Next row above so the keyframe section reads as one block.
+    constexpr int kRemoveLastWidth = 100;
+    constexpr int kRemoveSelWidth  = kColWidth - kThirdGap - kRemoveLastWidth;
+    CreateButton(x, y, kRemoveSelWidth, L"Remove Selected", KEYFRAME_REMOVE_SEL, "keyframe_remove_selected");
+    y -= 30; // same row
+    CreateButton(x + kRemoveSelWidth + kThirdGap, y, kRemoveLastWidth, L"Remove Last", KEYFRAME_REMOVE, "keyframe_remove");
 
 #ifdef _DEBUG
-    CreateButton(x, y, 200, L"Show nearby entities", SHOW_NEARBY, "show_nearby");
-    CreateButton(x, y, 200, L"Export all entities", EXPORT, "export_entities");
+    y += kSectionGap;
+    CreateButton(x, y, kColWidth, L"Show nearby entities", SHOW_NEARBY, "show_nearby");
+    CreateButton(x, y, kColWidth, L"Export all entities", EXPORT, "export_entities");
 #endif
+    const int column2Bottom = y;
+
+    // CreateButton/CreateText leave y 4px below their control (30px pitch, 26px control), so the
+    // bottom margin is slightly smaller than kMargin to keep the visual margin equal on all sides.
+    const int contentBottom = column1Bottom > column2Bottom ? column1Bottom : column2Bottom;
+    return { kMargin + kColWidth + kGutter + kColWidth + kMargin, contentBottom + kMargin - 4 };
 }
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow) {
@@ -1114,23 +1128,27 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
     };
     RegisterClass(&wndClass);
 
-#ifndef _DEBUG
-    int height = 660;
-#else
-    int height = 760;
-#endif
-
-    RECT rect;
-    GetClientRect(GetDesktopWindow(), &rect);
-    g_hwnd = CreateWindow(WINDOW_CLASS, WINDOW_TITLE,
-        WS_SYSMENU | WS_MINIMIZEBOX,
-        rect.right - 640, 200, 590, height,
+    // Create the window hidden, lay out the controls, then size the window to fit them exactly.
+    // (Overlapped windows always get a caption, so WS_CAPTION here just makes AdjustWindowRect accurate.)
+    const DWORD windowStyle = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    g_hwnd = CreateWindow(WINDOW_CLASS, WINDOW_TITLE, windowStyle,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
         nullptr, nullptr, hInstance, nullptr);
-    ShowWindow(g_hwnd, nCmdShow);
-    UpdateWindow(g_hwnd);
     g_hInstance = hInstance;
 
-    CreateComponents();
+    SIZE clientSize = CreateComponents();
+    RECT frame = { 0, 0, clientSize.cx, clientSize.cy };
+    AdjustWindowRect(&frame, windowStyle, FALSE);
+    const int windowWidth  = frame.right - frame.left;
+    const int windowHeight = frame.bottom - frame.top;
+
+    // Place it near the right edge of the screen, as before.
+    RECT desktop;
+    GetClientRect(GetDesktopWindow(), &desktop);
+    SetWindowPos(g_hwnd, nullptr, desktop.right - windowWidth - 50, 200, windowWidth, windowHeight, SWP_NOZORDER);
+    ShowWindow(g_hwnd, nCmdShow);
+    UpdateWindow(g_hwnd);
+
     Hotkeys::Get()->SanityCheckHotkeys();
 
     g_witnessProc = std::make_shared<Memory>(L"witness64_d3d11.exe", L"witness64_d3d11.exe");

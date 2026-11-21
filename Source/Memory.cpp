@@ -268,6 +268,7 @@ int32_t Memory::CallFunction(int64_t address,
     int32_t exitCode = 0;
     static_assert(sizeof(DWORD) == sizeof(exitCode));
     GetExitCodeThread(thread, reinterpret_cast<LPDWORD>(&exitCode));
+    CloseHandle(thread);
     return exitCode;
 }
 
