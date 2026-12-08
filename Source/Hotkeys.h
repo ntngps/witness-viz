@@ -64,6 +64,10 @@ private:
         "keyframe_next: Control-3\n"
         "dolly_mark_subject: Control-4\n"
         "dolly_zoom: Control-5\n"
-        "dolly_back: Control-6\n";
+        "dolly_back: Control-6\n"
+        "path_play: Control-7\n"
+        "path_curved:\n"
+        "path_save:\n"
+        "path_load:\n";
         // "toggle_lights: F5\n";
 };

@@ -3,12 +3,16 @@
 #include "Version.h"
 #include "shellapi.h"
 #include "Shlobj.h"
+#include <commdlg.h> // Save/Load Path file dialogs
 
 #include "Trainer.h"
 #include "Hotkeys.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <fstream>
 #include <mutex>
 #include <unordered_set>
 
@@ -54,6 +58,12 @@
 #define KEYFRAME_REFRESH    (WM_APP + 1)
 #define DOLLY_STATUS        (WM_APP + 2)
 #define DOLLY_DONE          (WM_APP + 3)
+#define MOVE_DONE           (WM_APP + 4)
+#define PATH_PLAY           0x43D
+#define PATH_CURVED         0x43E
+#define PATH_SECONDS        0x43F
+#define PATH_SAVE           0x440
+#define PATH_LOAD           0x441
 
 // BUGS:
 // - Changing from old ver to new ver can set FOV = 0?
@@ -97,16 +107,21 @@ std::vector<float> g_savedCameraAng = {0.0f, 0.0f};
 struct Keyframe {
     std::vector<float> pos;
     std::vector<float> ang;
+    float fov = 0.0f; // horizontal FOV in degrees, as in the FOV field; 0 = not recorded (failed read)
 };
 std::vector<Keyframe> g_keyframes;
 int g_currentKeyframeIdx = -1;
-int g_targetKeyframeIdx = -1;
-std::vector<float> g_lerpStartPos;
-std::vector<float> g_lerpStartAng;
-float g_lerpT = 0.0f;
-std::mutex g_keyframeMutex;
+int g_targetKeyframeIdx = -1;     // >= 0 while a glide or path is running; set to -1 to cancel it
+int g_glideGeneration = 0;        // bumped by every new glide or path, so an older one knows to stop
+int g_pathGeneration = 0;         // generation of the last Play Path, so pressing it again can stop it
+std::mutex g_keyframeMutex;       // guards the keyframe values above
 HWND g_keyframeList = nullptr;
 HWND g_easingSpeed = nullptr;
+HWND g_pathSeconds = nullptr;
+// While a glide or path writes the FOV, the heartbeat FOV sync only reads it. MOVE_DONE (UI thread)
+// puts the final FOV into the FOV field *before* clearing this, the same order as DOLLY_DONE.
+std::atomic<bool> g_moveOwnsFov = false;
+std::atomic<float> g_moveLastFov = 0.0f;
 
 // --- DOLLY ZOOM ---
 // The camera slides along its view direction while the FOV changes so that
@@ -197,9 +212,11 @@ void RefreshKeyframeList() {
     for (int i = 0; i < (int)g_keyframes.size(); i++) {
         const auto& kf = g_keyframes[i];
         std::wstring entry(80, L'\0');
-        int len = swprintf_s(entry.data(), entry.size(),
-            L"[%d]  X%.1f  Y%.1f  Z%.1f", i + 1, kf.pos[0], kf.pos[1], kf.pos[2]);
-        entry.resize(len);
+        int len = kf.fov > 0.0f
+            // Single spaces so an entry with the FOV still fits beside the scrollbar.
+            ? swprintf_s(entry.data(), entry.size(), L"[%d] X%.1f Y%.1f Z%.1f %.0f\x00B0", i + 1, kf.pos[0], kf.pos[1], kf.pos[2], kf.fov)
+            : swprintf_s(entry.data(), entry.size(), L"[%d] X%.1f Y%.1f Z%.1f", i + 1, kf.pos[0], kf.pos[1], kf.pos[2]);
+        entry.resize(len > 0 ? len : 0);
         SendMessage(g_keyframeList, LB_ADDSTRING, 0, (LPARAM)entry.c_str());
     }
     if (g_currentKeyframeIdx >= 0 && g_currentKeyframeIdx < (int)g_keyframes.size()) {
@@ -428,6 +445,498 @@ void StartDolly(const std::shared_ptr<Trainer>& trainer, bool goBack) {
     }).detach();
 }
 
+// --- KEYFRAME GLIDES ---
+// Glides the camera from where it is now to the previous (goNext = false) or next keyframe.
+// Called from the UI thread (heartbeat hotkey poll) and from command threads (buttons).
+// Like the dolly, each glide runs on its own thread at ~500 updates per second: at the
+// heartbeat's 10 updates per second the camera visibly stepped.
+// A glide stops early if a newer glide starts, a dolly starts, its target keyframe is removed,
+// noclip is turned off, or the game closes (all of these set g_targetKeyframeIdx to -1 or bump
+// g_glideGeneration).
+void StartKeyframeGlide(const std::shared_ptr<Trainer>& trainer, bool goNext) {
+    if (!trainer) return;
+    if (!IsDlgButtonChecked(g_hwnd, NOCLIP_ENABLED)) return;
+
+    float easingSpeed = g_easingSpeed ? GetWindowFloat(g_easingSpeed) : 1.0f;
+    if (easingSpeed <= 0.0f) easingSpeed = 1.0f;
+    const double seconds = 2.0 / easingSpeed; // Easing Speed 1.0 = 2 seconds per move, same pace as before
+
+    auto startPos = trainer->GetCameraPos();
+    auto startAng = trainer->GetCameraAng(); // [0] = yaw, [1] = pitch (radians)
+    if (startPos.size() != 3 || startAng.size() != 2) return;
+    const float startFov = trainer->GetFov();
+
+    Keyframe target;
+    int generation = 0;
+    bool writesFov = false; // only when both ends have a real FOV (a failed read returns 0)
+    {
+        std::lock_guard<std::mutex> lock(g_keyframeMutex);
+        if (g_keyframes.empty()) return;
+        int targetIdx = -1;
+        if (goNext) {
+            int nextIdx = (g_currentKeyframeIdx < 0) ? 0 : g_currentKeyframeIdx + 1;
+            if (nextIdx < (int)g_keyframes.size()) targetIdx = nextIdx;
+        } else {
+            if      (g_currentKeyframeIdx > 0) targetIdx = g_currentKeyframeIdx - 1;
+            else if (g_currentKeyframeIdx < 0) targetIdx = 0;
+        }
+        if (targetIdx < 0) return;
+        target = g_keyframes[targetIdx];
+        if (target.pos.size() != 3 || target.ang.size() != 2) return;
+        g_targetKeyframeIdx = targetIdx; // also tells a running dolly to stop
+        generation = ++g_glideGeneration;
+        writesFov = startFov > 0.0f && target.fov > 0.0f;
+        g_moveOwnsFov = writesFov;
+    }
+
+    std::thread([trainer, startPos, startAng, startFov, target, seconds, generation, writesFov] {
+        SetCurrentThreadName(L"Keyframe Glide");
+        HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        while (trainer->HeartbeatActive()) {
+            {
+                std::lock_guard<std::mutex> lock(g_keyframeMutex);
+                if (g_glideGeneration != generation || g_targetKeyframeIdx < 0) break; // replaced or cancelled
+            }
+
+            double u = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / seconds;
+            bool finished = u >= 1.0;
+            if (finished) u = 1.0;
+            float s = (float)(u * u * (3.0 - 2.0 * u)); // smoothstep: slow start, fast middle, slow end
+
+            trainer->SetCameraPos({
+                startPos[0] + s * (target.pos[0] - startPos[0]),
+                startPos[1] + s * (target.pos[1] - startPos[1]),
+                startPos[2] + s * (target.pos[2] - startPos[2]),
+            });
+            trainer->SetCameraAng({
+                startAng[0] + s * (target.ang[0] - startAng[0]),
+                startAng[1] + s * (target.ang[1] - startAng[1]),
+            });
+            if (writesFov) {
+                float fov = startFov + s * (target.fov - startFov);
+                trainer->SetFov(fov);
+                g_moveLastFov = fov;
+            }
+
+            if (finished) {
+                {
+                    std::lock_guard<std::mutex> lock(g_keyframeMutex);
+                    if (g_glideGeneration == generation && g_targetKeyframeIdx >= 0) {
+                        // g_targetKeyframeIdx (not a copy) because removing an earlier keyframe shifts it.
+                        g_currentKeyframeIdx = g_targetKeyframeIdx;
+                        g_targetKeyframeIdx = -1;
+                    }
+                }
+                PostMessage(g_hwnd, KEYFRAME_REFRESH, 0, 0);
+                break;
+            }
+            if (timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -20000; // 2 ms, in 100 ns units (negative = relative)
+                SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+                WaitForSingleObject(timer, 10);
+            } else {
+                Sleep(1);
+            }
+        }
+        if (timer) CloseHandle(timer);
+        if (writesFov) PostMessage(g_hwnd, MOVE_DONE, (WPARAM)generation, 0);
+    }).detach();
+}
+
+// Records the camera's current position, angle and FOV as a new keyframe at the end of the list.
+void AddKeyframe(const std::shared_ptr<Trainer>& trainer) {
+    if (!trainer) return;
+    Keyframe kf;
+    kf.pos = trainer->GetCameraPos();
+    kf.ang = trainer->GetCameraAng();
+    float fov = trainer->GetFov();
+    kf.fov = fov > 0.0f ? fov : 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(g_keyframeMutex);
+        g_keyframes.push_back(kf);
+        g_currentKeyframeIdx = (int)g_keyframes.size() - 1;
+    }
+    PostMessage(g_hwnd, KEYFRAME_REFRESH, 0, 0);
+}
+
+// --- CAMERA PATH (Play Path) ---
+// Flies through every keyframe in one continuous move: a cut to keyframe 1, then an ease-in,
+// a steady cruise, and an ease-out at the last keyframe.
+// Straight mode: straight lines between keyframes, with sharp corners.
+// Curved mode: a Bezier curve that passes through every keyframe. Each keyframe's handles point
+// along the line from the previous keyframe to the next, a third of the segment long (the usual
+// "auto" handles in animation software). Angles and FOV blend smoothly through the keyframes too,
+// without overshooting past any keyframe's value.
+namespace {
+constexpr double kPi = 3.14159265358979323846;
+
+// How much a turn or a zoom counts against distance travelled when sharing out the path's time:
+// one radian of turning takes as long as travelling this far. Without it, a keyframe that only
+// turns the camera (same position) would get no time at all and snap round.
+constexpr double kMetersPerRadian = 8.0;
+
+// Progress (0 to 1) along the path at time u (0 to 1): speeds up for the first `ramp` of the time,
+// cruises at a constant speed, then slows down for the last `ramp`. The speed-ups follow smoothstep.
+double CruiseEase(double u, double ramp) {
+    if (u <= 0.0) return 0.0;
+    if (u >= 1.0) return 1.0;
+    const double vmax = 1.0 / (1.0 - ramp);
+    auto rampDistance = [](double x) { return x * x * x - 0.5 * x * x * x * x; }; // integral of smoothstep
+    if (u < ramp)       return vmax * ramp * rampDistance(u / ramp);
+    if (u > 1.0 - ramp) return 1.0 - vmax * ramp * rampDistance((1.0 - u) / ramp);
+    return vmax * (0.5 * ramp + (u - ramp));
+}
+
+struct CameraPath {
+    bool curved = false;
+    bool writesFov = false;
+    std::vector<std::array<double, 3>> pos;
+    std::vector<std::array<double, 3>> dir;          // unit handle direction at each keyframe (curved)
+    std::vector<double> yaw, pitch, fov;
+    std::vector<double> yawSlope, pitchSlope, fovSlope; // rate of change at each keyframe (curved)
+    std::vector<double> weight;                       // share of the path's time, per segment
+    std::vector<double> start;                        // total weight before each segment
+    double total = 0.0;
+};
+
+// keys must hold at least 2 keyframes, each with 3 position and 2 angle values.
+CameraPath BuildCameraPath(const std::vector<Keyframe>& keys, bool curved, float currentFov) {
+    CameraPath path;
+    path.curved = curved;
+    const size_t n = keys.size();
+
+    for (size_t k = 0; k < n; k++) {
+        path.pos.push_back({keys[k].pos[0], keys[k].pos[1], keys[k].pos[2]});
+        // Turn the short way round: keep each yaw within half a turn of the previous one.
+        double y = keys[k].ang[0];
+        if (k > 0) {
+            while (y - path.yaw[k - 1] >  kPi) y -= 2.0 * kPi;
+            while (y - path.yaw[k - 1] < -kPi) y += 2.0 * kPi;
+        }
+        path.yaw.push_back(y);
+        path.pitch.push_back(keys[k].ang[1]);
+        path.fov.push_back(keys[k].fov);
+    }
+
+    // Keyframes without a recorded FOV (loaded from an old file, or a failed read) use the
+    // current FOV, or else the first recorded one. With no FOV anywhere, the path leaves it alone.
+    float fillFov = currentFov;
+    if (fillFov <= 0.0f) {
+        for (const auto& kf : keys) if (kf.fov > 0.0f) { fillFov = kf.fov; break; }
+    }
+    path.writesFov = fillFov > 0.0f;
+    for (auto& f : path.fov) if (f <= 0.0) f = fillFov;
+
+    for (size_t i = 0; i + 1 < n; i++) {
+        double dx = path.pos[i + 1][0] - path.pos[i][0];
+        double dy = path.pos[i + 1][1] - path.pos[i][1];
+        double dz = path.pos[i + 1][2] - path.pos[i][2];
+        double w = sqrt(dx * dx + dy * dy + dz * dz);
+        w = (std::max)(w, kMetersPerRadian * fabs(path.yaw[i + 1] - path.yaw[i]));
+        w = (std::max)(w, kMetersPerRadian * fabs(path.pitch[i + 1] - path.pitch[i]));
+        if (path.writesFov) w = (std::max)(w, kMetersPerRadian * fabs(path.fov[i + 1] - path.fov[i]) * kPi / 180.0);
+        w = (std::max)(w, 0.001);
+        path.start.push_back(path.total);
+        path.weight.push_back(w);
+        path.total += w;
+    }
+
+    // Bezier handle directions: along the line from the previous keyframe to the next one.
+    for (size_t k = 0; k < n; k++) {
+        size_t a = k == 0 ? 0 : k - 1;
+        size_t b = k == n - 1 ? n - 1 : k + 1;
+        std::array<double, 3> d = {
+            path.pos[b][0] - path.pos[a][0],
+            path.pos[b][1] - path.pos[a][1],
+            path.pos[b][2] - path.pos[a][2],
+        };
+        double len = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (len > 1e-6) { d[0] /= len; d[1] /= len; d[2] /= len; }
+        else            { d = {0.0, 0.0, 0.0}; }
+        path.dir.push_back(d);
+    }
+
+    // Rates of change for angles and FOV at each keyframe. At a keyframe where the value turns
+    // back (a local high or low point), the rate is 0, so the curve never overshoots past it.
+    auto slopes = [&](const std::vector<double>& v) {
+        std::vector<double> s(n - 1), m(n);
+        for (size_t i = 0; i + 1 < n; i++) s[i] = (v[i + 1] - v[i]) / path.weight[i];
+        m[0] = s[0];
+        m[n - 1] = s[n - 2];
+        for (size_t k = 1; k + 1 < n; k++) {
+            m[k] = (s[k - 1] * s[k] > 0.0) ? 2.0 * s[k - 1] * s[k] / (s[k - 1] + s[k]) : 0.0;
+        }
+        return m;
+    };
+    path.yawSlope   = slopes(path.yaw);
+    path.pitchSlope = slopes(path.pitch);
+    path.fovSlope   = slopes(path.fov);
+    return path;
+}
+
+struct CameraSample {
+    std::vector<float> pos, ang;
+    float fov = 0.0f;
+};
+
+// The camera at `progress` (0 to path.total) along the path.
+CameraSample SampleCameraPath(const CameraPath& path, double progress) {
+    size_t i = 0;
+    while (i + 1 < path.weight.size() && progress >= path.start[i + 1]) i++;
+    double t = (progress - path.start[i]) / path.weight[i];
+    t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+    const double w = path.weight[i];
+
+    auto blend = [&](const std::vector<double>& v, const std::vector<double>& slope) {
+        if (!path.curved) return v[i] + t * (v[i + 1] - v[i]);
+        // Cubic Hermite curve (the same family as Bezier, described by rates instead of handles).
+        double t2 = t * t, t3 = t2 * t;
+        return (2 * t3 - 3 * t2 + 1) * v[i] + (t3 - 2 * t2 + t) * w * slope[i]
+             + (-2 * t3 + 3 * t2)    * v[i + 1] + (t3 - t2)     * w * slope[i + 1];
+    };
+
+    CameraSample out;
+    const auto& p0 = path.pos[i];
+    const auto& p3 = path.pos[i + 1];
+    if (!path.curved) {
+        for (int c = 0; c < 3; c++) out.pos.push_back((float)(p0[c] + t * (p3[c] - p0[c])));
+    } else {
+        double dx = p3[0] - p0[0], dy = p3[1] - p0[1], dz = p3[2] - p0[2];
+        double handle = sqrt(dx * dx + dy * dy + dz * dz) / 3.0;
+        double u = 1.0 - t;
+        for (int c = 0; c < 3; c++) {
+            double p1 = p0[c] + path.dir[i][c] * handle;
+            double p2 = p3[c] - path.dir[i + 1][c] * handle;
+            out.pos.push_back((float)(u * u * u * p0[c] + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3[c]));
+        }
+    }
+    // The yaw was unwrapped to turn the short way; bring it back into -pi..pi, as the game stores it.
+    out.ang = {(float)std::remainder(blend(path.yaw, path.yawSlope), 2.0 * kPi), (float)blend(path.pitch, path.pitchSlope)};
+    out.fov = path.writesFov ? (float)blend(path.fov, path.fovSlope) : 0.0f;
+    return out;
+}
+} // namespace
+
+// Plays every keyframe as one continuous move. Pressing it again while the path plays stops it.
+// Called from the UI thread (heartbeat hotkey poll) and from command threads (the button).
+void StartPathPlayback(const std::shared_ptr<Trainer>& trainer) {
+    if (!trainer) return;
+    auto fail = [] { MessageBeep(MB_ICONHAND); }; // the game is usually fullscreen, so beep
+
+    {
+        std::lock_guard<std::mutex> lock(g_keyframeMutex);
+        if (g_pathGeneration != 0 && g_pathGeneration == g_glideGeneration && g_targetKeyframeIdx >= 0) {
+            g_targetKeyframeIdx = -1; // a path is playing: stop it
+            return;
+        }
+    }
+
+    // Read the controls before taking the keyframe lock: from a command thread these calls wait on
+    // the UI thread, which may itself be waiting for the lock.
+    if (!IsDlgButtonChecked(g_hwnd, NOCLIP_ENABLED)) return fail();
+    const float seconds = g_pathSeconds ? GetWindowFloat(g_pathSeconds) : 0.0f;
+    if (!(seconds > 0.0f)) return fail();
+    const bool curved = IsDlgButtonChecked(g_hwnd, PATH_CURVED) != 0;
+    const float currentFov = trainer->GetFov();
+
+    CameraPath path;
+    int generation = 0;
+    int lastIdx = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_keyframeMutex);
+        if (g_keyframes.size() < 2) return fail();
+        for (const auto& kf : g_keyframes) {
+            if (kf.pos.size() != 3 || kf.ang.size() != 2) return fail();
+        }
+        path = BuildCameraPath(g_keyframes, curved, currentFov);
+        lastIdx = (int)g_keyframes.size() - 1;
+        g_targetKeyframeIdx = lastIdx; // also tells a running dolly to stop
+        generation = ++g_glideGeneration;
+        g_pathGeneration = generation;
+        g_moveOwnsFov = path.writesFov;
+    }
+
+    // Ease in and out over 1.5 seconds, or a quarter of the path each if it's shorter than 6 seconds.
+    const double ramp = (std::min)(0.25, 1.5 / seconds);
+
+    std::thread([trainer, path = std::move(path), seconds, ramp, generation] {
+        SetCurrentThreadName(L"Camera Path");
+        HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        while (trainer->HeartbeatActive()) {
+            {
+                std::lock_guard<std::mutex> lock(g_keyframeMutex);
+                if (g_glideGeneration != generation || g_targetKeyframeIdx < 0) break; // replaced or cancelled
+            }
+
+            double u = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / seconds;
+            bool finished = u >= 1.0;
+            CameraSample cam = SampleCameraPath(path, finished ? path.total : CruiseEase(u, ramp) * path.total);
+
+            trainer->SetCameraPos(cam.pos);
+            trainer->SetCameraAng(cam.ang);
+            if (path.writesFov && cam.fov > 0.0f) {
+                trainer->SetFov(cam.fov);
+                g_moveLastFov = cam.fov;
+            }
+
+            if (finished) {
+                {
+                    std::lock_guard<std::mutex> lock(g_keyframeMutex);
+                    if (g_glideGeneration == generation && g_targetKeyframeIdx >= 0) {
+                        g_currentKeyframeIdx = g_targetKeyframeIdx; // the last keyframe
+                        g_targetKeyframeIdx = -1;
+                    }
+                }
+                PostMessage(g_hwnd, KEYFRAME_REFRESH, 0, 0);
+                break;
+            }
+            if (timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -20000; // 2 ms, in 100 ns units (negative = relative)
+                SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+                WaitForSingleObject(timer, 10);
+            } else {
+                Sleep(1);
+            }
+        }
+        if (timer) CloseHandle(timer);
+        if (path.writesFov) PostMessage(g_hwnd, MOVE_DONE, (WPARAM)generation, 0);
+    }).detach();
+}
+
+// --- SAVE / LOAD PATH ---
+// Keyframe sets are saved as plain text, so they can be read and tweaked in Notepad.
+// These run on the UI thread (see WM_COMMAND): the file dialogs belong there.
+std::wstring GetCameraPathFolder() {
+    std::wstring folder;
+    PWSTR outPath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, NULL, &outPath))) folder = outPath;
+    CoTaskMemFree(outPath);
+    if (folder.empty()) return folder;
+    folder += L"\\Witness Visualizer\\Camera Paths";
+    SHCreateDirectoryExW(NULL, folder.c_str(), NULL); // does nothing if it already exists
+    return folder;
+}
+
+void ShowPathFileError(const std::wstring& message) {
+    MessageBoxW(g_hwnd, message.c_str(), L"Camera path", MB_OK | MB_ICONWARNING);
+}
+
+void SaveCameraPath() {
+    std::vector<Keyframe> keys;
+    {
+        std::lock_guard<std::mutex> lock(g_keyframeMutex);
+        keys = g_keyframes;
+    }
+    if (keys.empty()) return ShowPathFileError(L"There are no keyframes to save yet.");
+
+    std::wstring folder = GetCameraPathFolder();
+    wchar_t fileName[MAX_PATH] = L"";
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"Camera path (*.txt)\0*.txt\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileName;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrInitialDir = folder.empty() ? nullptr : folder.c_str();
+    ofn.lpstrDefExt = L"txt";
+    ofn.lpstrTitle = L"Save camera path";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) return; // cancelled
+
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, fileName, L"w") != 0 || !file) return ShowPathFileError(L"Couldn't write that file.");
+    fprintf(file, "# Witness Visualizer camera path\n");
+    fprintf(file, "# key: X Y Z yaw pitch FOV (yaw and pitch in radians, FOV in degrees, 0 = not recorded)\n");
+    fprintf(file, "path_seconds %.9g\n", GetWindowFloat(g_pathSeconds));
+    fprintf(file, "easing_speed %.9g\n", GetWindowFloat(g_easingSpeed));
+    fprintf(file, "curved %d\n", IsDlgButtonChecked(g_hwnd, PATH_CURVED) ? 1 : 0);
+    for (const auto& kf : keys) {
+        if (kf.pos.size() != 3 || kf.ang.size() != 2) continue;
+        fprintf(file, "key %.9g %.9g %.9g %.9g %.9g %.9g\n", kf.pos[0], kf.pos[1], kf.pos[2], kf.ang[0], kf.ang[1], kf.fov);
+    }
+    bool failed = ferror(file) != 0;
+    if (fclose(file) != 0) failed = true;
+    if (failed) ShowPathFileError(L"Something went wrong while writing that file.");
+}
+
+void LoadCameraPath() {
+    std::wstring folder = GetCameraPathFolder();
+    wchar_t fileName[MAX_PATH] = L"";
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"Camera path (*.txt)\0*.txt\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileName;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrInitialDir = folder.empty() ? nullptr : folder.c_str();
+    ofn.lpstrTitle = L"Load camera path";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return; // cancelled
+
+    std::ifstream file(fileName);
+    if (!file) return ShowPathFileError(L"Couldn't open that file.");
+
+    std::vector<Keyframe> keys;
+    float pathSeconds = 0.0f, easingSpeed = 0.0f;
+    int curved = -1;
+    std::string line;
+    int lineNo = 0;
+    while (std::getline(file, line)) {
+        lineNo++;
+        char name[32] = {};
+        if (sscanf_s(line.c_str(), " %31s", name, (unsigned)sizeof(name)) != 1 || name[0] == '#') continue;
+
+        if (strcmp(name, "key") == 0) {
+            float v[6] = {};
+            int count = sscanf_s(line.c_str(), " key %f %f %f %f %f %f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
+            bool valid = count >= 5;
+            for (int c = 0; c < count; c++) if (!std::isfinite(v[c])) valid = false;
+            if (!valid) return ShowPathFileError(L"Line " + std::to_wstring(lineNo) + L" isn't a valid keyframe. Nothing was loaded.");
+            Keyframe kf;
+            kf.pos = {v[0], v[1], v[2]};
+            kf.ang = {v[3], v[4]};
+            kf.fov = (count >= 6 && v[5] > 0.0f) ? v[5] : 0.0f;
+            keys.push_back(kf);
+        } else if (strcmp(name, "path_seconds") == 0) {
+            sscanf_s(line.c_str(), " path_seconds %f", &pathSeconds);
+        } else if (strcmp(name, "easing_speed") == 0) {
+            sscanf_s(line.c_str(), " easing_speed %f", &easingSpeed);
+        } else if (strcmp(name, "curved") == 0) {
+            sscanf_s(line.c_str(), " curved %d", &curved);
+        }
+        // Other lines are ignored, so a file from a newer version still loads.
+    }
+    if (keys.empty()) return ShowPathFileError(L"No keyframes found in that file.");
+
+    size_t existing = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_keyframeMutex);
+        existing = g_keyframes.size();
+    }
+    if (existing > 0) {
+        std::wstring question = L"Replace the " + std::to_wstring(existing) + L" current keyframes with the "
+            + std::to_wstring(keys.size()) + L" in this file?";
+        if (MessageBoxW(g_hwnd, question.c_str(), L"Load camera path", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_keyframeMutex);
+        g_keyframes = keys;
+        g_currentKeyframeIdx = -1; // Next goes to keyframe 1
+        g_targetKeyframeIdx = -1;  // stops any glide or path that's playing
+    }
+    if (std::isfinite(pathSeconds) && pathSeconds > 0.0f) SetFloatText(g_pathSeconds, pathSeconds);
+    if (std::isfinite(easingSpeed) && easingSpeed > 0.0f) SetFloatText(g_easingSpeed, easingSpeed);
+    if (curved >= 0) CheckDlgButton(g_hwnd, PATH_CURVED, curved != 0);
+    RefreshKeyframeList();
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
         case WM_DESTROY:
@@ -484,6 +993,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             case ProcStatus::Stopped:
             case ProcStatus::NotRunning:
                 g_dollyCancel = true; // stop writing to a game that's gone
+                {
+                    std::lock_guard<std::mutex> lock(g_keyframeMutex);
+                    g_targetKeyframeIdx = -1; // same for a keyframe glide
+                }
                 // Reset the title & launch text but nothing else (trainer manages itself).
                 SetStringText(g_hwnd, WINDOW_TITLE);
                 SetStringText(g_activateGame, L"Launch game");
@@ -609,25 +1122,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 // hotkeys -- skip the poll so one keypress doesn't act twice.
                 if (IsDlgButtonChecked(hwnd, NOCLIP_ENABLED) && g_hwnd != GetForegroundWindow()) {
                     static bool s_prevAddKf = false, s_prevRemoveKf = false;
-                    static bool s_prevPrevKf = false, s_prevNextKf = false;
+                    static bool s_prevPrevKf = false, s_prevNextKf = false, s_prevPlayPath = false;
 
                     bool ctrl      = (GetAsyncKeyState(VK_CONTROL)   & 0x8000) != 0;
                     bool addKf     = ctrl && (GetAsyncKeyState(VK_OEM_PLUS)  & 0x8000) != 0;
                     bool removeKf  = ctrl && (GetAsyncKeyState(VK_OEM_MINUS) & 0x8000) != 0;
                     bool prevKf    = ctrl && (GetAsyncKeyState('2')           & 0x8000) != 0;
                     bool nextKf    = ctrl && (GetAsyncKeyState('3')           & 0x8000) != 0;
+                    bool playPath  = ctrl && (GetAsyncKeyState('7')           & 0x8000) != 0;
 
-                    if (addKf && !s_prevAddKf) {
-                        Keyframe kf;
-                        kf.pos = g_trainer->GetCameraPos();
-                        kf.ang = g_trainer->GetCameraAng();
-                        {
-                            std::lock_guard<std::mutex> lock(g_keyframeMutex);
-                            g_keyframes.push_back(kf);
-                            g_currentKeyframeIdx = (int)g_keyframes.size() - 1;
-                        }
-                        PostMessage(g_hwnd, KEYFRAME_REFRESH, 0, 0);
-                    }
+                    if (addKf && !s_prevAddKf) AddKeyframe(g_trainer);
 
                     if (removeKf && !s_prevRemoveKf) {
                         {
@@ -642,51 +1146,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                         PostMessage(g_hwnd, KEYFRAME_REFRESH, 0, 0);
                     }
 
-                    if (prevKf && !s_prevPrevKf) {
-                        int targetIdx = -1;
-                        {
-                            std::lock_guard<std::mutex> lock(g_keyframeMutex);
-                            if (!g_keyframes.empty()) {
-                                if      (g_currentKeyframeIdx > 0)  targetIdx = g_currentKeyframeIdx - 1;
-                                else if (g_currentKeyframeIdx < 0)  targetIdx = 0;
-                            }
-                        }
-                        if (targetIdx >= 0) {
-                            auto startPos = g_trainer->GetCameraPos();
-                            auto startAng = g_trainer->GetCameraAng();
-                            std::lock_guard<std::mutex> lock(g_keyframeMutex);
-                            g_targetKeyframeIdx = targetIdx;
-                            g_lerpStartPos = startPos;
-                            g_lerpStartAng = startAng;
-                            g_lerpT = 0.0f;
-                        }
-                    }
-
-                    if (nextKf && !s_prevNextKf) {
-                        int targetIdx = -1;
-                        {
-                            std::lock_guard<std::mutex> lock(g_keyframeMutex);
-                            if (!g_keyframes.empty()) {
-                                int maxIdx  = (int)g_keyframes.size() - 1;
-                                int nextIdx = (g_currentKeyframeIdx < 0) ? 0 : g_currentKeyframeIdx + 1;
-                                if (nextIdx <= maxIdx) targetIdx = nextIdx;
-                            }
-                        }
-                        if (targetIdx >= 0) {
-                            auto startPos = g_trainer->GetCameraPos();
-                            auto startAng = g_trainer->GetCameraAng();
-                            std::lock_guard<std::mutex> lock(g_keyframeMutex);
-                            g_targetKeyframeIdx = targetIdx;
-                            g_lerpStartPos = startPos;
-                            g_lerpStartAng = startAng;
-                            g_lerpT = 0.0f;
-                        }
-                    }
+                    if (prevKf && !s_prevPrevKf) StartKeyframeGlide(g_trainer, false);
+                    if (nextKf && !s_prevNextKf) StartKeyframeGlide(g_trainer, true);
+                    if (playPath && !s_prevPlayPath) StartPathPlayback(g_trainer);
 
                     s_prevAddKf    = addKf;
                     s_prevRemoveKf = removeKf;
                     s_prevPrevKf   = prevKf;
                     s_prevNextKf   = nextKf;
+                    s_prevPlayPath = playPath;
                 }
 
                 // --- DOLLY ZOOM HOTKEYS (polled, for the same reasons as the keyframe keys above) ---
@@ -709,53 +1177,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 // Turning noclip off mid-dolly stops it (the camera can't be moved without noclip).
                 if (g_dollyRunning && !IsDlgButtonChecked(hwnd, NOCLIP_ENABLED)) g_dollyCancel = true;
 
-                // --- CAMERA KEYFRAME ANIMATION ---
-                if (g_targetKeyframeIdx >= 0 && IsDlgButtonChecked(hwnd, NOCLIP_ENABLED)) {
-                    Keyframe targetKf;
-                    std::vector<float> startPos, startAng;
-                    float easingSpeedVal = g_easingSpeed ? GetWindowFloat(g_easingSpeed) : 1.0f;
-                    if (easingSpeedVal <= 0.0f) easingSpeedVal = 1.0f;
-                    bool valid = false;
-                    bool done = false;
-                    float lerpT = 0.0f;
-
-                    {
-                        std::lock_guard<std::mutex> lock(g_keyframeMutex);
-                        if (g_targetKeyframeIdx < (int)g_keyframes.size() &&
-                            g_lerpStartPos.size() == 3 && g_lerpStartAng.size() == 2) {
-                            g_lerpT += easingSpeedVal * 0.05f;
-                            if (g_lerpT > 1.0f) g_lerpT = 1.0f;
-                            lerpT = g_lerpT;
-                            targetKf = g_keyframes[g_targetKeyframeIdx];
-                            startPos = g_lerpStartPos;
-                            startAng = g_lerpStartAng;
-                            valid = true;
-                            if (g_lerpT >= 1.0f) {
-                                g_currentKeyframeIdx = g_targetKeyframeIdx;
-                                g_targetKeyframeIdx = -1;
-                                done = true;
-                            }
-                        } else {
-                            g_targetKeyframeIdx = -1;
-                        }
-                    }
-
-                    if (valid) {
-                        // Smoothstep easing: slow start, fast middle, slow end
-                        float t = lerpT * lerpT * (3.0f - 2.0f * lerpT);
-                        std::vector<float> newPos = {
-                            startPos[0] + t * (targetKf.pos[0] - startPos[0]),
-                            startPos[1] + t * (targetKf.pos[1] - startPos[1]),
-                            startPos[2] + t * (targetKf.pos[2] - startPos[2])
-                        };
-                        std::vector<float> newAng = {
-                            startAng[0] + t * (targetKf.ang[0] - startAng[0]),
-                            startAng[1] + t * (targetKf.ang[1] - startAng[1])
-                        };
-                        g_trainer->SetCameraPos(newPos);
-                        g_trainer->SetCameraAng(newAng);
-                        if (done) PostMessage(g_hwnd, KEYFRAME_REFRESH, 0, 0);
-                    }
+                // --- CAMERA KEYFRAME GLIDES ---
+                // The glide itself runs on its own thread (StartKeyframeGlide). Turning noclip off
+                // mid-glide stops it, since the camera can't be moved without noclip.
+                if (g_targetKeyframeIdx >= 0 && !IsDlgButtonChecked(hwnd, NOCLIP_ENABLED)) {
+                    std::lock_guard<std::mutex> lock(g_keyframeMutex);
+                    g_targetKeyframeIdx = -1;
                 }
 
                 /* // 1. Read the inputs
@@ -812,8 +1239,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 // If we are the foreground window, set FOV. Otherwise, read FOV.
                 // Guard against 0/negative: a transient failed memory read returns 0, and an
                 // empty text box parses as 0 -- neither should ever be pushed into the game.
-                // While a dolly zoom runs, it owns the FOV: only read it (DOLLY_DONE syncs the final value).
-                if (g_hwnd == GetForegroundWindow() && !g_dollyRunning) {
+                // While a dolly zoom, glide or path runs, it owns the FOV: only read it (DOLLY_DONE and
+                // MOVE_DONE sync the final value).
+                if (g_hwnd == GetForegroundWindow() && !g_dollyRunning && !g_moveOwnsFov) {
                     float fov = GetWindowFloat(g_fovCurrent);
                     if (fov > 0.0f) g_trainer->SetFov(fov);
                 } else {
@@ -859,7 +1287,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             if (g_dollyLastFov > 0.0f) SetFloatText(g_fovCurrent, g_dollyLastFov);
             g_dollyRunning = false;
             return 0;
+        case MOVE_DONE:
+        {
+            // wParam is the glide/path generation that ended. If a newer one has started since, it
+            // owns the FOV now, so leave everything alone.
+            bool current;
+            {
+                std::lock_guard<std::mutex> lock(g_keyframeMutex);
+                current = (int)wParam == g_glideGeneration;
+            }
+            if (current) {
+                // Final FOV into the field *before* clearing g_moveOwnsFov, as in DOLLY_DONE.
+                if (g_moveLastFov > 0.0f) SetFloatText(g_fovCurrent, g_moveLastFov);
+                g_moveOwnsFov = false;
+            }
+            return 0;
+        }
         case WM_COMMAND:
+            // Save/Load Path open file dialogs, which belong on the UI thread. (The dialogs keep
+            // handling messages, so the heartbeat keeps running while they're open.)
+            if (HIWORD(wParam) == BN_CLICKED && (LOWORD(wParam) == PATH_SAVE || LOWORD(wParam) == PATH_LOAD)) {
+                static bool s_dialogOpen = false; // a hotkey could arrive while a dialog is already open
+                if (!s_dialogOpen) {
+                    s_dialogOpen = true;
+                    if (LOWORD(wParam) == PATH_SAVE) SaveCameraPath();
+                    else                             LoadCameraPath();
+                    s_dialogOpen = false;
+                }
+                return 0;
+            }
             break; // LOWORD(wParam) contains the actual command, handled below
         default:
             return DefWindowProc(hwnd, message, wParam, lParam);
@@ -954,15 +1410,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             }
         } else if (command == KEYFRAME_ADD) {
             if (!IsDlgButtonChecked(g_hwnd, NOCLIP_ENABLED)) return;
-            Keyframe kf;
-            kf.pos = trainer->GetCameraPos();
-            kf.ang = trainer->GetCameraAng();
-            {
-                std::lock_guard<std::mutex> lock(g_keyframeMutex);
-                g_keyframes.push_back(kf);
-                g_currentKeyframeIdx = (int)g_keyframes.size() - 1;
-            }
-            PostMessage(g_hwnd, KEYFRAME_REFRESH, 0, 0);
+            AddKeyframe(trainer);
         } else if (command == KEYFRAME_REMOVE) {
             {
                 std::lock_guard<std::mutex> lock(g_keyframeMutex);
@@ -990,34 +1438,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 PostMessage(g_hwnd, KEYFRAME_REFRESH, 0, 0);
             }
         } else if (command == KEYFRAME_PREV) {
-            if (!IsDlgButtonChecked(g_hwnd, NOCLIP_ENABLED)) return;
-            std::lock_guard<std::mutex> lock(g_keyframeMutex);
-            if (!g_keyframes.empty() && g_currentKeyframeIdx > 0) {
-                g_targetKeyframeIdx = g_currentKeyframeIdx - 1;
-                g_lerpStartPos = trainer->GetCameraPos();
-                g_lerpStartAng = trainer->GetCameraAng();
-                g_lerpT = 0.0f;
-            } else if (!g_keyframes.empty() && g_currentKeyframeIdx < 0) {
-                g_targetKeyframeIdx = 0;
-                g_lerpStartPos = trainer->GetCameraPos();
-                g_lerpStartAng = trainer->GetCameraAng();
-                g_lerpT = 0.0f;
-            }
+            StartKeyframeGlide(trainer, false);
         } else if (command == KEYFRAME_NEXT) {
-            if (!IsDlgButtonChecked(g_hwnd, NOCLIP_ENABLED)) return;
-            std::lock_guard<std::mutex> lock(g_keyframeMutex);
-            if (!g_keyframes.empty()) {
-                int maxIdx = (int)g_keyframes.size() - 1;
-                int nextIdx = (g_currentKeyframeIdx < 0) ? 0 : g_currentKeyframeIdx + 1;
-                if (nextIdx <= maxIdx) {
-                    g_targetKeyframeIdx = nextIdx;
-                    g_lerpStartPos = trainer->GetCameraPos();
-                    g_lerpStartAng = trainer->GetCameraAng();
-                    g_lerpT = 0.0f;
-                }
-            }
+            StartKeyframeGlide(trainer, true);
+        } else if (command == PATH_PLAY) {
+            StartPathPlayback(trainer);
+        } else if (command == PATH_CURVED) {
+            ToggleOptionAndReturnNewState(PATH_CURVED); // read when each path starts
+        } else if (command == PATH_SECONDS) {
+            // Read when each path starts; no action needed here.
         } else if (command == EASING_SPEED) {
-            // Read directly in heartbeat; no action needed here.
+            // Read when each glide starts; no action needed here.
         } else if (command == KEYFRAME_LIST) {
             // Listbox selection change notification; no action needed.
         } else if (command == DOLLY_MARK) {
@@ -1152,7 +1583,7 @@ SIZE CreateComponents() {
     constexpr int kButtonGap  = 10;  // space between side-by-side buttons
     constexpr int kHalfWidth  = (kColWidth - kButtonGap) / 2; // two buttons sharing a row
     constexpr int kFieldX     = 95;  // a text field's offset from its row label
-    constexpr int kListHeight = 150; // keyframe list
+    constexpr int kListHeight = 110; // keyframe list (shorter since the camera path rows, so the window fits a 1080p-tall screen)
 
     // ---------------- Column 1 ----------------
     int x = kMargin;
@@ -1224,6 +1655,7 @@ SIZE CreateComponents() {
     refRow(L"Ctrl + =",   L"Add keyframe");
     refRow(L"Ctrl + -",   L"Remove last");
     refRow(L"Ctrl + 2 / 3", L"Previous / next");
+    refRow(L"Ctrl + 7",   L"Play path / stop");
     y += 6;
     refHeader(L"Dolly zoom keys (noclip on):");
     refRow(L"Ctrl + 4",   L"Mark subject");
@@ -1300,6 +1732,21 @@ SIZE CreateComponents() {
     CreateButton(x, y, kRemoveSelWidth, L"Remove Selected", KEYFRAME_REMOVE_SEL, "keyframe_remove_selected");
     y -= 30; // same row
     CreateButton(x + kRemoveSelWidth + kThirdGap, y, kRemoveLastWidth, L"Remove Last", KEYFRAME_REMOVE, "keyframe_remove");
+
+    // --- CAMERA PATH: play all keyframes as one move, and save/load keyframe sets ---
+    CreateLabel(x, y + 5, kFieldX, L"Path Seconds");
+    g_pathSeconds = CreateText(x + kFieldX, y, kColWidth - kFieldX, L"10", PATH_SECONDS);
+
+    // Play Path | [ ] Curved path -- the checkbox row is centered on the button's height.
+    CreateButton(x, y, kHalfWidth, L"Play Path", PATH_PLAY, "path_play");
+    {
+        int checkY = y - 30 + 5;
+        CreateLabelAndCheckbox(x + kHalfWidth + kButtonGap, checkY, kHalfWidth - 20, L"Curved path", PATH_CURVED, "path_curved");
+    }
+
+    CreateButton(x, y, kHalfWidth, L"Save Path...", PATH_SAVE, "path_save");
+    y -= 30; // same row
+    CreateButton(x + kHalfWidth + kButtonGap, y, kHalfWidth, L"Load Path...", PATH_LOAD, "path_load");
 
     // --- DOLLY ZOOM ---
     y += kSectionGap;
