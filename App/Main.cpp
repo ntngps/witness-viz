@@ -64,6 +64,9 @@
 #define PATH_SECONDS        0x43F
 #define PATH_SAVE           0x440
 #define PATH_LOAD           0x441
+#define ORBIT_START         0x442
+#define ORBIT_SPEED         0x443
+#define ORBIT_STATUS        (WM_APP + 5)
 
 // BUGS:
 // - Changing from old ver to new ver can set FOV = 0?
@@ -133,6 +136,14 @@ float g_dollyReturnFov = 0.0f;           // FOV the last forward dolly started a
 std::wstring g_dollyStatusText;          // shown in g_dollyStatus by the UI thread (DOLLY_STATUS)
 std::atomic<bool> g_dollyRunning = false; // cleared on the UI thread by DOLLY_DONE, see there
 std::atomic<bool> g_dollyCancel = false;
+
+// --- ORBIT ---
+// Circles the camera around the dolly's marked subject, always facing it. Runs until stopped.
+std::atomic<bool> g_orbitRunning = false;       // set by StartOrbit, cleared by the orbit thread as it exits
+std::atomic<bool> g_orbitStopRequested = false; // ease to a gentle stop (Orbit pressed again)
+std::atomic<bool> g_orbitCancel = false;        // stop right now (another camera move started, noclip off, game closed)
+std::wstring g_orbitStatusText;                 // guarded by g_dollyMutex, shown by the UI thread (ORBIT_STATUS)
+HWND g_orbitSpeed = nullptr, g_orbitStatus = nullptr;
 std::atomic<float> g_dollyLastFov = 0.0f; // last FOV the dolly wrote, copied into the FOV field when it ends
 HWND g_dollyEndFov = nullptr, g_dollySeconds = nullptr, g_dollyStatus = nullptr;
 
@@ -387,6 +398,7 @@ void StartDolly(const std::shared_ptr<Trainer>& trainer, bool goBack) {
         std::lock_guard<std::mutex> lock(g_keyframeMutex);
         g_targetKeyframeIdx = -1;
     }
+    if (g_orbitRunning) g_orbitCancel = true; // same for an orbit
     g_dollyCancel = false;
     g_dollyLastFov = startFov;
 
@@ -488,6 +500,7 @@ void StartKeyframeGlide(const std::shared_ptr<Trainer>& trainer, bool goNext) {
         writesFov = startFov > 0.0f && target.fov > 0.0f;
         g_moveOwnsFov = writesFov;
     }
+    if (g_orbitRunning) g_orbitCancel = true; // the newest camera move wins
 
     std::thread([trainer, startPos, startAng, startFov, target, seconds, generation, writesFov] {
         SetCurrentThreadName(L"Keyframe Glide");
@@ -758,6 +771,7 @@ void StartPathPlayback(const std::shared_ptr<Trainer>& trainer) {
         g_pathGeneration = generation;
         g_moveOwnsFov = path.writesFov;
     }
+    if (g_orbitRunning) g_orbitCancel = true; // the newest camera move wins
 
     // Ease in and out over 1.5 seconds, or a quarter of the path each if it's shorter than 6 seconds.
     const double ramp = (std::min)(0.25, 1.5 / seconds);
@@ -806,6 +820,138 @@ void StartPathPlayback(const std::shared_ptr<Trainer>& trainer) {
         }
         if (timer) CloseHandle(timer);
         if (path.writesFov) PostMessage(g_hwnd, MOVE_DONE, (WPARAM)generation, 0);
+    }).detach();
+}
+
+// --- ORBIT ---
+// Like SetDollyStatus: safe from any thread, the UI thread shows the text (ORBIT_STATUS).
+void SetOrbitStatus(const std::wstring& text) {
+    {
+        std::lock_guard<std::mutex> lock(g_dollyMutex);
+        g_orbitStatusText = text;
+    }
+    PostMessage(g_hwnd, ORBIT_STATUS, 0, 0);
+}
+
+// Starts circling the marked subject, or, if an orbit is running, eases it to a stop.
+// The camera keeps its current distance and height from the subject, so where you start the orbit
+// from sets the shot. It turns to face the subject while it speeds up, then always faces it.
+// Called from the UI thread (heartbeat hotkey poll) and from command threads (the button).
+void ToggleOrbit(const std::shared_ptr<Trainer>& trainer) {
+    if (!trainer) return;
+    if (g_orbitRunning.exchange(true)) {
+        if (!g_orbitStopRequested.exchange(true)) SetOrbitStatus(L"Slowing to a stop");
+        return;
+    }
+    auto fail = [](const std::wstring& message) {
+        g_orbitRunning = false;
+        MessageBeep(MB_ICONHAND); // the game is usually fullscreen, so beep
+        SetOrbitStatus(message);
+    };
+
+    // Read the controls first (from a command thread these wait on the UI thread).
+    if (!IsDlgButtonChecked(g_hwnd, NOCLIP_ENABLED)) return fail(L"Turn on noclip");
+    const float degreesPerSecond = g_orbitSpeed ? GetWindowFloat(g_orbitSpeed) : 0.0f;
+    if (!std::isfinite(degreesPerSecond) || degreesPerSecond == 0.0f) return fail(L"Speed can't be 0");
+
+    std::vector<float> subject;
+    {
+        std::lock_guard<std::mutex> lock(g_dollyMutex);
+        subject = g_dollySubject;
+    }
+    if (subject.size() != 3) return fail(L"Mark a subject first");
+
+    auto startPos = trainer->GetCameraPos();
+    auto startAng = trainer->GetCameraAng(); // [0] = yaw, [1] = pitch (radians)
+    if (startPos.size() != 3 || startAng.size() != 2) return fail(L"Can't read camera");
+
+    const double dx = startPos[0] - subject[0];
+    const double dy = startPos[1] - subject[1];
+    const double radius = sqrt(dx * dx + dy * dy);       // horizontal distance, kept for the whole orbit
+    const double height = startPos[2] - subject[2];       // height above the subject, also kept
+    if (radius < 0.5) return fail(L"Too close to subject");
+
+    // The newest camera move wins: stop any glide, path or dolly.
+    {
+        std::lock_guard<std::mutex> lock(g_keyframeMutex);
+        g_targetKeyframeIdx = -1;
+    }
+    if (g_dollyRunning) g_dollyCancel = true;
+    g_orbitStopRequested = false;
+    g_orbitCancel = false;
+
+    std::wstring status(80, L'\0');
+    int len = swprintf_s(status.data(), status.size(), L"%s, %.0f m out",
+        degreesPerSecond > 0.0f ? L"Right" : L"Left", radius);
+    status.resize(len > 0 ? len : 0);
+    SetOrbitStatus(status);
+
+    constexpr double kPi = 3.14159265358979323846;
+    const double omega = degreesPerSecond * kPi / 180.0; // radians per second; positive moves the camera to its right
+    const double startTheta = atan2(dy, dx);              // the camera's angle around the subject
+    // Facing the subject from angle theta means yaw = theta + pi. The camera may not face it yet,
+    // so start from its own aim and blend that offset away while the orbit speeds up.
+    const double lookPitch = atan2(-height, radius);
+    const double yawOffset   = std::remainder(startTheta + kPi - startAng[0], 2.0 * kPi);
+    const double pitchOffset = lookPitch - startAng[1];
+
+    std::thread([trainer, subject, radius, height, omega, startTheta, lookPitch, yawOffset, pitchOffset] {
+        SetCurrentThreadName(L"Orbit");
+        HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+
+        constexpr double kRamp = 1.5; // seconds to speed up, and to slow down when stopped
+        auto smoothstep = [](double x) { x = x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x); return x * x * (3.0 - 2.0 * x); };
+
+        const auto t0 = std::chrono::steady_clock::now();
+        auto last = t0;
+        double theta = startTheta;
+        double speedFactor = 0.0;     // 0 to 1, how much of the full speed we're at
+        double stopAt = -1.0;         // time the stop was requested, or -1
+        double speedFactorAtStop = 0.0;
+        bool finished = false;
+        while (!g_orbitCancel && trainer->HeartbeatActive()) {
+            const auto now = std::chrono::steady_clock::now();
+            const double t  = std::chrono::duration<double>(now - t0).count();
+            const double dt = std::chrono::duration<double>(now - last).count();
+            last = now;
+
+            if (stopAt < 0.0 && g_orbitStopRequested) {
+                stopAt = t;
+                speedFactorAtStop = speedFactor;
+            }
+            if (stopAt < 0.0) {
+                speedFactor = smoothstep(t / kRamp);
+            } else {
+                double x = (t - stopAt) / kRamp;
+                speedFactor = speedFactorAtStop * (1.0 - smoothstep(x));
+                if (x >= 1.0) finished = true;
+            }
+            theta += omega * speedFactor * dt;
+
+            const double aim = smoothstep(t / kRamp); // 0 = the camera's own starting aim, 1 = facing the subject
+            trainer->SetCameraPos({
+                (float)(subject[0] + radius * cos(theta)),
+                (float)(subject[1] + radius * sin(theta)),
+                (float)(subject[2] + height),
+            });
+            trainer->SetCameraAng({
+                (float)std::remainder(theta + kPi - (1.0 - aim) * yawOffset, 2.0 * kPi),
+                (float)(lookPitch - (1.0 - aim) * pitchOffset),
+            });
+
+            if (finished) break;
+            if (timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -20000; // 2 ms, in 100 ns units (negative = relative)
+                SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+                WaitForSingleObject(timer, 10);
+            } else {
+                Sleep(1);
+            }
+        }
+        if (timer) CloseHandle(timer);
+        SetOrbitStatus(finished ? L"Stopped" : L"Interrupted");
+        g_orbitRunning = false;
     }).detach();
 }
 
@@ -993,6 +1139,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             case ProcStatus::Stopped:
             case ProcStatus::NotRunning:
                 g_dollyCancel = true; // stop writing to a game that's gone
+                if (g_orbitRunning) g_orbitCancel = true;
                 {
                     std::lock_guard<std::mutex> lock(g_keyframeMutex);
                     g_targetKeyframeIdx = -1; // same for a keyframe glide
@@ -1051,7 +1198,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
                 // --- OMNI-DIRECTIONAL CINEMATIC DRONE ENGINE ---
 
-                if (IsDlgButtonChecked(hwnd, NOCLIP_SMOOTHING) && g_targetKeyframeIdx < 0 && !g_dollyRunning) {
+                if (IsDlgButtonChecked(hwnd, NOCLIP_SMOOTHING) && g_targetKeyframeIdx < 0 && !g_dollyRunning && !g_orbitRunning) {
                     // 1. Read Drone Inputs (Mapped to I, J, K, L so we don't fight the game's WASD!)
                     bool fwdHeld = GetAsyncKeyState('I') & 0x8000;
                     bool backHeld = GetAsyncKeyState('K') & 0x8000;
@@ -1159,23 +1306,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
                 // --- DOLLY ZOOM HOTKEYS (polled, for the same reasons as the keyframe keys above) ---
                 if (IsDlgButtonChecked(hwnd, NOCLIP_ENABLED) && g_hwnd != GetForegroundWindow()) {
-                    static bool s_prevMark = false, s_prevDolly = false, s_prevBack = false;
+                    static bool s_prevMark = false, s_prevDolly = false, s_prevBack = false, s_prevOrbit = false;
 
                     bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                     bool mark  = ctrl && (GetAsyncKeyState('4') & 0x8000) != 0;
                     bool dolly = ctrl && (GetAsyncKeyState('5') & 0x8000) != 0;
                     bool back  = ctrl && (GetAsyncKeyState('6') & 0x8000) != 0;
+                    bool orbit = ctrl && (GetAsyncKeyState('8') & 0x8000) != 0;
 
                     if (mark  && !s_prevMark)  MarkDollySubject(g_trainer);
                     if (dolly && !s_prevDolly) StartDolly(g_trainer, false);
                     if (back  && !s_prevBack)  StartDolly(g_trainer, true);
+                    if (orbit && !s_prevOrbit) ToggleOrbit(g_trainer);
 
                     s_prevMark  = mark;
                     s_prevDolly = dolly;
                     s_prevBack  = back;
+                    s_prevOrbit = orbit;
                 }
-                // Turning noclip off mid-dolly stops it (the camera can't be moved without noclip).
+                // Turning noclip off mid-dolly or mid-orbit stops it (the camera can't be moved without noclip).
                 if (g_dollyRunning && !IsDlgButtonChecked(hwnd, NOCLIP_ENABLED)) g_dollyCancel = true;
+                if (g_orbitRunning && !IsDlgButtonChecked(hwnd, NOCLIP_ENABLED)) g_orbitCancel = true;
 
                 // --- CAMERA KEYFRAME GLIDES ---
                 // The glide itself runs on its own thread (StartKeyframeGlide). Turning noclip off
@@ -1279,6 +1430,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 text = g_dollyStatusText;
             }
             SetStringText(g_dollyStatus, text);
+            return 0;
+        }
+        case ORBIT_STATUS:
+        {
+            std::wstring text;
+            {
+                std::lock_guard<std::mutex> lock(g_dollyMutex);
+                text = g_orbitStatusText;
+            }
+            SetStringText(g_orbitStatus, text);
             return 0;
         }
         case DOLLY_DONE:
@@ -1441,6 +1602,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             StartKeyframeGlide(trainer, false);
         } else if (command == KEYFRAME_NEXT) {
             StartKeyframeGlide(trainer, true);
+        } else if (command == ORBIT_START) {
+            ToggleOrbit(trainer);
+        } else if (command == ORBIT_SPEED) {
+            // Read when each orbit starts; no action needed here.
         } else if (command == PATH_PLAY) {
             StartPathPlayback(trainer);
         } else if (command == PATH_CURVED) {
@@ -1631,6 +1796,19 @@ SIZE CreateComponents() {
     SetPosAndAngText(g_savedPos,   { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f });
     y += 80;
 
+    // --- ORBIT ---
+    // Circles the subject marked in the Dolly Zoom section. It lives in this column because the
+    // second column is already as tall as the window can be on a 1080p-tall screen.
+    y += kSectionGap;
+    CreateLabel(x, y, kColWidth, L"Orbit (around the marked subject):");
+    y += 22;
+    CreateLabel(x, y + 5, kFieldX, L"Degrees/sec");
+    g_orbitSpeed = CreateText(x + kFieldX, y, kColWidth - kFieldX, L"10", ORBIT_SPEED);
+    // The status sits beside the button, lined up with the field above, to save a row (the window is
+    // at its height limit). Its messages are kept short to fit in that space.
+    CreateButton(x, y, kFieldX - 5, L"Orbit / Stop", ORBIT_START, "orbit_subject");
+    g_orbitStatus = CreateLabel(x + kFieldX, y - 30 + 5, kColWidth - kFieldX, L"Negative = reverse");
+
     // --- HOTKEY QUICK REFERENCE ---
     // The drone and in-game keyframe keys are polled directly in the heartbeat (not read from
     // keybinds.txt), so they're fixed. If those keys change in the heartbeat, update them here too.
@@ -1657,10 +1835,11 @@ SIZE CreateComponents() {
     refRow(L"Ctrl + 2 / 3", L"Previous / next");
     refRow(L"Ctrl + 7",   L"Play path / stop");
     y += 6;
-    refHeader(L"Dolly zoom keys (noclip on):");
+    refHeader(L"Subject keys (noclip on):");
     refRow(L"Ctrl + 4",   L"Mark subject");
     refRow(L"Ctrl + 5",   L"Dolly / stop");
     refRow(L"Ctrl + 6",   L"Dolly back / stop");
+    refRow(L"Ctrl + 8",   L"Orbit / stop");
 
 #if _DEBUG
     y += kSectionGap;

@@ -43,6 +43,7 @@ Hotkeys::Hotkeys() {
     setDefault("dolly_zoom",      MASK_CONTROL | '5');
     setDefault("dolly_back",      MASK_CONTROL | '6');
     setDefault("path_play",       MASK_CONTROL | '7');
+    setDefault("orbit_subject",   MASK_CONTROL | '8');
 
     // Can't be changed, used to signal 'end of hold'
     _hotkeyNames["key_released"] = KEYCODE_RELEASE;
@@ -171,6 +172,7 @@ bool Hotkeys::ParseHotkeyFile() {
         {"dolly_zoom",      "Control-5"},
         {"dolly_back",      "Control-6"},
         {"path_play",       "Control-7"},
+        {"orbit_subject",   "Control-8"},
         // Hotkeys with no default key (path_curved, path_save, path_load) must NOT go in this list:
         // an unbound entry never lands in _hotkeyNames, so it would be appended again on every launch.
     };

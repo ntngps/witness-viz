@@ -68,6 +68,7 @@ private:
         "path_play: Control-7\n"
         "path_curved:\n"
         "path_save:\n"
-        "path_load:\n";
+        "path_load:\n"
+        "orbit_subject: Control-8\n";
         // "toggle_lights: F5\n";
 };

@@ -6,8 +6,8 @@
 // If you change the version or name, also update the matching strings in App.rc
 // and <TargetName> in App.vcxproj (EXE_NAME must match the built exe's filename).
 #define MAJOR 26
-#define MINOR 10
-#define PATCH 20
+#define MINOR 12
+#define PATCH 7
 
 #define VERSION_STR     TO_STRING(MAJOR) L"." TO_STRING(MINOR) L"." TO_STRING(PATCH)
 #define VERSION         MAJOR, MINOR, PATCH
