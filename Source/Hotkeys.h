@@ -69,6 +69,7 @@ private:
         "path_curved:\n"
         "path_save:\n"
         "path_load:\n"
-        "orbit_subject: Control-8\n";
+        "orbit_subject: Control-8\n"
+        "look_at_lock: Control-9\n";
         // "toggle_lights: F5\n";
 };

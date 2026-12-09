@@ -67,6 +67,7 @@
 #define ORBIT_START         0x442
 #define ORBIT_SPEED         0x443
 #define ORBIT_STATUS        (WM_APP + 5)
+#define LOOK_AT_LOCK        0x444
 
 // BUGS:
 // - Changing from old ver to new ver can set FOV = 0?
@@ -144,6 +145,17 @@ std::atomic<bool> g_orbitStopRequested = false; // ease to a gentle stop (Orbit 
 std::atomic<bool> g_orbitCancel = false;        // stop right now (another camera move started, noclip off, game closed)
 std::wstring g_orbitStatusText;                 // guarded by g_dollyMutex, shown by the UI thread (ORBIT_STATUS)
 HWND g_orbitSpeed = nullptr, g_orbitStatus = nullptr;
+
+// --- LOOK-AT LOCK ---
+// While on, keeps the camera aimed at the dolly's marked subject wherever it moves (drone, noclip WASD).
+std::atomic<bool> g_lookAtOn = false;            // mirrors the Look-at Lock checkbox (the thread can't cheaply read it)
+std::atomic<bool> g_lookAtThreadRunning = false; // set by SetLookAtLock, cleared by the thread as it exits
+
+// --- DRONE ENGINE ---
+// Runs on its own ~500 Hz thread (DroneThread). The heartbeat copies the controls it needs into these.
+std::atomic<bool>  g_droneOn = false;             // Cinematic Z-Smoothing is ticked and the game is running
+std::atomic<float> g_droneSpeed = 10.0f;          // the Noclip Speed field
+std::atomic<bool>  g_droneThreadRunning = false;  // set by the heartbeat when it starts the thread, cleared as it exits
 std::atomic<float> g_dollyLastFov = 0.0f; // last FOV the dolly wrote, copied into the FOV field when it ends
 HWND g_dollyEndFov = nullptr, g_dollySeconds = nullptr, g_dollyStatus = nullptr;
 
@@ -955,6 +967,221 @@ void ToggleOrbit(const std::shared_ptr<Trainer>& trainer) {
     }).detach();
 }
 
+// --- DRONE ENGINE ---
+// I/K move forward/back along the full look direction, J/L strafe level, numpad 8/2 move straight up/down,
+// with momentum. Started by the heartbeat while Cinematic Z-Smoothing is ticked; exits when it's unticked
+// or the game closes. Paused while a glide, path, dolly or orbit moves the camera.
+// Top speed is kSpeedScale x Noclip Speed metres per second. The old heartbeat version moved 0.01 x Noclip Speed
+// per ~0.1 s tick (0.1x per second) with 5%-per-tick momentum (90% of full speed after ~4.5 s); once the motion
+// was smooth both felt far too slow. Tuned by the user: 4x the old speed, so the drone is right at the same
+// Noclip Speed that suits WASD, and it reaches 90% of full speed (or stops) in about kRampSeconds.
+// Pressing the game's own W/A/S/D drops the drone's momentum at once, so noclip movement takes over cleanly.
+void DroneThread(std::shared_ptr<Trainer> trainer) {
+    SetCurrentThreadName(L"Drone");
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+
+    constexpr double kSpeedScale  = 0.4;                  // top speed in metres per second, per unit of Noclip Speed
+    constexpr double kRampSeconds = 0.8;                  // time to reach 90% of full speed, or to slow to 10% of it
+    const double kResponse = log(10.0) / kRampSeconds;   // per second: how fast the speed catches up with the keys
+    double curFwd = 0.0, curRight = 0.0, curUp = 0.0; // metres per second
+    // The position is tracked in double precision: adding a few millimetres at a time to a float far from
+    // the origin would round unevenly. If the game moved the camera (noclip WASD), its value is picked up.
+    bool tracking = false;
+    double exact[3] = {};
+    std::vector<float> lastWritten;
+    auto last = std::chrono::steady_clock::now();
+
+    while (g_droneOn && trainer->HeartbeatActive()) {
+        const auto now = std::chrono::steady_clock::now();
+        double dt = std::chrono::duration<double>(now - last).count();
+        last = now;
+        if (dt > 0.05) dt = 0.05; // after a stall, don't lurch
+
+        bool otherMove;
+        {
+            std::lock_guard<std::mutex> lock(g_keyframeMutex);
+            otherMove = g_targetKeyframeIdx >= 0;
+        }
+        otherMove = otherMove || g_dollyRunning || g_orbitRunning;
+        const bool wasdHeld = (GetAsyncKeyState('W') & 0x8000) || (GetAsyncKeyState('A') & 0x8000)
+                           || (GetAsyncKeyState('S') & 0x8000) || (GetAsyncKeyState('D') & 0x8000);
+
+        if (otherMove || wasdHeld) {
+            // Another move (or the game's noclip WASD) owns the camera. Drop any momentum so the drone
+            // doesn't keep drifting once it ends.
+            curFwd = curRight = curUp = 0.0;
+            tracking = false;
+        } else {
+            const double speed = kSpeedScale * g_droneSpeed;
+            const double targetFwd   = ((GetAsyncKeyState('I') & 0x8000) ? speed : 0.0) - ((GetAsyncKeyState('K') & 0x8000) ? speed : 0.0);
+            const double targetRight = ((GetAsyncKeyState('L') & 0x8000) ? speed : 0.0) - ((GetAsyncKeyState('J') & 0x8000) ? speed : 0.0);
+            const double targetUp    = ((GetAsyncKeyState(VK_NUMPAD8) & 0x8000) ? speed : 0.0) - ((GetAsyncKeyState(VK_NUMPAD2) & 0x8000) ? speed : 0.0);
+
+            const double blend = 1.0 - exp(-kResponse * dt);
+            curFwd   += (targetFwd   - curFwd)   * blend;
+            curRight += (targetRight - curRight) * blend;
+            curUp    += (targetUp    - curUp)    * blend;
+
+            if (fabs(curFwd) > 0.001 || fabs(curRight) > 0.001 || fabs(curUp) > 0.001) {
+                // The camera angle is two floats in radians: [0] = yaw, [1] = pitch (positive = up, Z is up).
+                // It is NOT a quaternion -- reading it as one made the movement direction depend on the heading.
+                auto ang = trainer->GetCameraAng();
+                auto pos = trainer->GetCameraPos();
+                if (ang.size() == 2 && pos.size() == 3) {
+                    if (!tracking || pos != lastWritten) {
+                        for (int i = 0; i < 3; i++) exact[i] = pos[i];
+                        tracking = true;
+                    }
+                    const double yaw = ang[0], pitch = ang[1];
+                    // Forward follows the full look direction (like noclip W/S); right stays level (like A/D);
+                    // up/down is straight up/down in the world.
+                    exact[0] += (curFwd * cos(pitch) * cos(yaw) + curRight * sin(yaw)) * dt;
+                    exact[1] += (curFwd * cos(pitch) * sin(yaw) - curRight * cos(yaw)) * dt;
+                    exact[2] += (curFwd * sin(pitch) + curUp) * dt;
+                    exact[2] = CLAMP(exact[2], -10000.0, 10000.0);
+                    lastWritten = { (float)exact[0], (float)exact[1], (float)exact[2] };
+                    trainer->SetCameraPos(lastWritten);
+                }
+            } else {
+                tracking = false; // standing still: re-read the position when we next move
+            }
+        }
+
+        if (timer) {
+            LARGE_INTEGER due;
+            due.QuadPart = -20000; // 2 ms, in 100 ns units (negative = relative)
+            SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+            WaitForSingleObject(timer, 10);
+        } else {
+            Sleep(1);
+        }
+    }
+    if (timer) CloseHandle(timer);
+    g_droneThreadRunning = false;
+}
+
+// --- LOOK-AT LOCK ---
+// Turns the lock on or off. While on, a ~500 Hz thread keeps turning the camera to face the marked
+// subject, so you can fly past things (drone keys or noclip WASD) with the subject held in frame.
+// It pauses while a glide, path, dolly or orbit runs (they aim the camera themselves), and each time it
+// takes over it eases from the camera's current aim to the subject instead of snapping.
+// Called from the UI thread (heartbeat hotkey poll, noclip off, game closed) and from command threads.
+void SetLookAtLock(const std::shared_ptr<Trainer>& trainer, bool on) {
+    if (!on) {
+        g_lookAtOn = false;
+        CheckDlgButton(g_hwnd, LOOK_AT_LOCK, false);
+        return;
+    }
+    if (!trainer) return;
+    if (!IsDlgButtonChecked(g_hwnd, NOCLIP_ENABLED)) {
+        MessageBeep(MB_ICONHAND); // the game is usually fullscreen, so beep
+        return;
+    }
+    bool haveSubject;
+    {
+        std::lock_guard<std::mutex> lock(g_dollyMutex);
+        haveSubject = g_dollySubject.size() == 3;
+    }
+    if (!haveSubject) {
+        MessageBeep(MB_ICONHAND);
+        SetDollyStatus(L"Mark a subject first (Ctrl+4)"); // takes g_dollyMutex itself, so not inside the lock
+        return;
+    }
+    CheckDlgButton(g_hwnd, LOOK_AT_LOCK, true);
+    g_lookAtOn = true;
+    if (g_lookAtThreadRunning.exchange(true)) return; // a lock thread is already running; it carries on
+
+    std::thread([trainer] {
+        SetCurrentThreadName(L"Look-at Lock");
+        HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+
+        constexpr double kPi = 3.14159265358979323846;
+        constexpr double kBlend = 0.75;   // seconds to ease from the camera's own aim to the subject
+        constexpr double kTooClose = 1.0; // closer than this (metres) the aim would spin, so let go
+        auto smoothstep = [](double x) { x = x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x); return x * x * (3.0 - 2.0 * x); };
+
+        bool engaged = false;          // false = the next write starts a fresh ease-in
+        auto engagedAt = std::chrono::steady_clock::now();
+        double yawOffset = 0.0, pitchOffset = 0.0; // camera's own aim minus the subject aim, at engage time
+        double lastYaw = 0.0;
+        std::vector<float> lastSubject;
+
+        for (;;) {
+            if (!g_lookAtOn || !trainer->HeartbeatActive()) {
+                g_lookAtThreadRunning = false;
+                // Switched back on in the instant we were stopping? Keep going (unless a new thread took over).
+                if (g_lookAtOn && trainer->HeartbeatActive() && !g_lookAtThreadRunning.exchange(true)) {
+                    engaged = false;
+                    continue;
+                }
+                break;
+            }
+
+            bool otherMove;
+            {
+                std::lock_guard<std::mutex> lock(g_keyframeMutex);
+                otherMove = g_targetKeyframeIdx >= 0;
+            }
+            otherMove = otherMove || g_dollyRunning || g_orbitRunning;
+
+            std::vector<float> subject;
+            {
+                std::lock_guard<std::mutex> lock(g_dollyMutex);
+                subject = g_dollySubject;
+            }
+            if (subject != lastSubject) engaged = false; // re-marked: ease to the new subject
+            lastSubject = subject;
+
+            if (otherMove || subject.size() != 3) {
+                engaged = false;
+            } else {
+                auto pos = trainer->GetCameraPos();
+                if (pos.size() == 3) {
+                    const double dx = subject[0] - pos[0];
+                    const double dy = subject[1] - pos[1];
+                    const double dz = subject[2] - pos[2];
+                    const double flat = sqrt(dx * dx + dy * dy);
+                    if (sqrt(flat * flat + dz * dz) < kTooClose) {
+                        engaged = false; // sitting on the subject: leave the aim alone
+                    } else {
+                        // Directly above or below the subject the heading is undefined, so hold it.
+                        const double yaw = flat > 0.1 ? atan2(dy, dx) : lastYaw;
+                        const double pitch = atan2(dz, flat);
+                        lastYaw = yaw;
+                        if (!engaged) {
+                            auto ang = trainer->GetCameraAng(); // [0] = yaw, [1] = pitch (radians)
+                            if (ang.size() == 2) {
+                                yawOffset   = std::remainder(ang[0] - yaw, 2.0 * kPi);
+                                pitchOffset = ang[1] - pitch;
+                            } else {
+                                yawOffset = pitchOffset = 0.0;
+                            }
+                            engagedAt = std::chrono::steady_clock::now();
+                            engaged = true;
+                        }
+                        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - engagedAt).count();
+                        const double keep = 1.0 - smoothstep(t / kBlend); // how much of the camera's own aim is left
+                        trainer->SetCameraAng({
+                            (float)std::remainder(yaw + keep * yawOffset, 2.0 * kPi),
+                            (float)(pitch + keep * pitchOffset),
+                        });
+                    }
+                }
+            }
+
+            if (timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -20000; // 2 ms, in 100 ns units (negative = relative)
+                SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+                WaitForSingleObject(timer, 10);
+            } else {
+                Sleep(1);
+            }
+        }
+        if (timer) CloseHandle(timer);
+    }).detach();
+}
+
 // --- SAVE / LOAD PATH ---
 // Keyframe sets are saved as plain text, so they can be read and tweaked in Notepad.
 // These run on the UI thread (see WM_COMMAND): the file dialogs belong there.
@@ -1140,6 +1367,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             case ProcStatus::NotRunning:
                 g_dollyCancel = true; // stop writing to a game that's gone
                 if (g_orbitRunning) g_orbitCancel = true;
+                if (g_lookAtOn) SetLookAtLock(g_trainer, false);
+                g_droneOn = false; // the drone thread exits; the Running heartbeat restarts it when the game is back
                 {
                     std::lock_guard<std::mutex> lock(g_keyframeMutex);
                     g_targetKeyframeIdx = -1; // same for a keyframe glide
@@ -1197,69 +1426,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 g_trainer->SetNoclip(IsDlgButtonChecked(hwnd, NOCLIP_ENABLED));
 
                 // --- OMNI-DIRECTIONAL CINEMATIC DRONE ENGINE ---
-
-                if (IsDlgButtonChecked(hwnd, NOCLIP_SMOOTHING) && g_targetKeyframeIdx < 0 && !g_dollyRunning && !g_orbitRunning) {
-                    // 1. Read Drone Inputs (Mapped to I, J, K, L so we don't fight the game's WASD!)
-                    bool fwdHeld = GetAsyncKeyState('I') & 0x8000;
-                    bool backHeld = GetAsyncKeyState('K') & 0x8000;
-                    bool leftHeld = GetAsyncKeyState('J') & 0x8000;
-                    bool rightHeld = GetAsyncKeyState('L') & 0x8000;
-                    bool upHeld = GetAsyncKeyState(VK_NUMPAD8) & 0x8000;
-                    bool downHeld = GetAsyncKeyState(VK_NUMPAD2) & 0x8000;
-
-                    // 2. Determine target velocities in LOCAL space (-1.0 to 1.0)
-                    float baseSpeed = 0.01f * GetWindowFloat(g_noclipSpeed);
-                    float targetFwd = (fwdHeld ? baseSpeed : 0.0f) - (backHeld ? baseSpeed : 0.0f);
-                    float targetRight = (rightHeld ? baseSpeed : 0.0f) - (leftHeld ? baseSpeed : 0.0f);
-                    float targetUp = (upHeld ? baseSpeed : 0.0f) - (downHeld ? baseSpeed : 0.0f);
-
-                    // 3. Keep track of current momentum for all 3 axes
-                    static float curFwd = 0.0f;
-                    static float curRight = 0.0f;
-                    static float curUp = 0.0f;
-
-                    // 4. Apply Lerp (Friction / Weight)
-                    float friction = 0.05f;
-                    curFwd += (targetFwd - curFwd) * friction;
-                    curRight += (targetRight - curRight) * friction;
-                    curUp += (targetUp - curUp) * friction;
-
-                    // 5. If the drone is moving, apply the complex math!
-                    if (abs(curFwd) > 0.0001f || abs(curRight) > 0.0001f || abs(curUp) > 0.0001f) {
-
-                        // A. Get the camera's rotation so we know which way we are looking.
-                        // The game stores it as two angles in radians: [0] = yaw (heading in the
-                        // X/Y plane, atan2(dy, dx)) and [1] = pitch (up/down, positive = up, Z is up).
-                        // This is the same layout SnapToPoint writes and the keyframes use.
-                        // (It is NOT a quaternion -- reading it as one made the movement direction
-                        // depend on which way the camera faced.)
-                        auto camAng = g_trainer->GetCameraAng();
-                        float yaw = camAng[0], pitch = camAng[1];
-
-                        // B. Forward follows the full look direction (like noclip W/S);
-                        // right is horizontal, perpendicular to the heading (like noclip A/D).
-                        float fwdX = cos(pitch) * cos(yaw);
-                        float fwdY = cos(pitch) * sin(yaw);
-                        float fwdZ = sin(pitch);
-
-                        float rightX = sin(yaw);
-                        float rightY = -cos(yaw);
-
-                        // C. Map our local momentum into 3D World Space.
-                        // Strafing stays level; up/down (numpad 8/2) is straight up/down in the world.
-                        float worldVelX = (curFwd * fwdX) + (curRight * rightX);
-                        float worldVelY = (curFwd * fwdY) + (curRight * rightY);
-                        float worldVelZ = (curFwd * fwdZ) + curUp;
-
-                        // D. Apply the final movement safely
-                        auto pos = g_trainer->GetCameraPos();
-                        pos[0] += worldVelX;
-                        pos[1] += worldVelY;
-                        pos[2] += worldVelZ;
-                        pos[2] = CLAMP(pos[2], -10000.0f, 10000.0f);
-
-                        g_trainer->SetCameraPos(pos);
-                    }
+                // The drone runs on its own ~500 Hz thread (DroneThread): moving the camera here, 10 times
+                // a second, made it visibly step. The heartbeat only hands it the checkbox and speed, since
+                // reading controls from that thread would wait on this one.
+                g_droneSpeed = GetWindowFloat(g_noclipSpeed);
+                g_droneOn = IsDlgButtonChecked(hwnd, NOCLIP_SMOOTHING) != 0;
+                if (g_droneOn && !g_droneThreadRunning.exchange(true)) {
+                    std::thread(DroneThread, g_trainer).detach();
                 }
 
                 // --- KEYFRAME HOTKEYS (polled via GetAsyncKeyState, same pattern as drone engine) ---
@@ -1306,27 +1479,31 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
                 // --- DOLLY ZOOM HOTKEYS (polled, for the same reasons as the keyframe keys above) ---
                 if (IsDlgButtonChecked(hwnd, NOCLIP_ENABLED) && g_hwnd != GetForegroundWindow()) {
-                    static bool s_prevMark = false, s_prevDolly = false, s_prevBack = false, s_prevOrbit = false;
+                    static bool s_prevMark = false, s_prevDolly = false, s_prevBack = false, s_prevOrbit = false, s_prevLookAt = false;
 
                     bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                     bool mark  = ctrl && (GetAsyncKeyState('4') & 0x8000) != 0;
                     bool dolly = ctrl && (GetAsyncKeyState('5') & 0x8000) != 0;
                     bool back  = ctrl && (GetAsyncKeyState('6') & 0x8000) != 0;
                     bool orbit = ctrl && (GetAsyncKeyState('8') & 0x8000) != 0;
+                    bool lookAt = ctrl && (GetAsyncKeyState('9') & 0x8000) != 0;
 
                     if (mark  && !s_prevMark)  MarkDollySubject(g_trainer);
                     if (dolly && !s_prevDolly) StartDolly(g_trainer, false);
                     if (back  && !s_prevBack)  StartDolly(g_trainer, true);
                     if (orbit && !s_prevOrbit) ToggleOrbit(g_trainer);
+                    if (lookAt && !s_prevLookAt) SetLookAtLock(g_trainer, !IsDlgButtonChecked(hwnd, LOOK_AT_LOCK));
 
                     s_prevMark  = mark;
                     s_prevDolly = dolly;
                     s_prevBack  = back;
                     s_prevOrbit = orbit;
+                    s_prevLookAt = lookAt;
                 }
                 // Turning noclip off mid-dolly or mid-orbit stops it (the camera can't be moved without noclip).
                 if (g_dollyRunning && !IsDlgButtonChecked(hwnd, NOCLIP_ENABLED)) g_dollyCancel = true;
                 if (g_orbitRunning && !IsDlgButtonChecked(hwnd, NOCLIP_ENABLED)) g_orbitCancel = true;
+                if (g_lookAtOn && !IsDlgButtonChecked(hwnd, NOCLIP_ENABLED)) SetLookAtLock(g_trainer, false);
 
                 // --- CAMERA KEYFRAME GLIDES ---
                 // The glide itself runs on its own thread (StartKeyframeGlide). Turning noclip off
@@ -1604,6 +1781,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             StartKeyframeGlide(trainer, true);
         } else if (command == ORBIT_START) {
             ToggleOrbit(trainer);
+        } else if (command == LOOK_AT_LOCK) {
+            SetLookAtLock(trainer, !IsDlgButtonChecked(g_hwnd, LOOK_AT_LOCK));
         } else if (command == ORBIT_SPEED) {
             // Read when each orbit starts; no action needed here.
         } else if (command == PATH_PLAY) {
@@ -1796,12 +1975,13 @@ SIZE CreateComponents() {
     SetPosAndAngText(g_savedPos,   { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f });
     y += 80;
 
-    // --- ORBIT ---
-    // Circles the subject marked in the Dolly Zoom section. It lives in this column because the
-    // second column is already as tall as the window can be on a 1080p-tall screen.
+    // --- LOOK-AT LOCK and ORBIT ---
+    // Both use the subject marked in the Dolly Zoom section. They live in this column because the
+    // second column is already as tall as the window can be on a 1080p-tall screen. The Look-at Lock
+    // checkbox doubles as this group's heading, to save a row (SetLookAtLock).
     y += kSectionGap;
-    CreateLabel(x, y, kColWidth, L"Orbit (around the marked subject):");
-    y += 22;
+    CreateLabelAndCheckbox(x, y, kColWidth - 20, L"Look-at Lock on subject", LOOK_AT_LOCK, "look_at_lock");
+    y += 2; // same 22px pitch the old heading row had
     CreateLabel(x, y + 5, kFieldX, L"Degrees/sec");
     g_orbitSpeed = CreateText(x + kFieldX, y, kColWidth - kFieldX, L"10", ORBIT_SPEED);
     // The status sits beside the button, lined up with the field above, to save a row (the window is
@@ -1828,18 +2008,19 @@ SIZE CreateComponents() {
     refRow(L"I / K",      L"Forward / back");
     refRow(L"J / L",      L"Strafe left / right");
     refRow(L"Num 8 / 2",  L"Up / down");
-    y += 6; // separate the two groups
+    y += 3; // separate the groups (kept small: the window is at its height limit)
     refHeader(L"Keyframe keys (noclip on):");
     refRow(L"Ctrl + =",   L"Add keyframe");
     refRow(L"Ctrl + -",   L"Remove last");
     refRow(L"Ctrl + 2 / 3", L"Previous / next");
     refRow(L"Ctrl + 7",   L"Play path / stop");
-    y += 6;
+    y += 3;
     refHeader(L"Subject keys (noclip on):");
     refRow(L"Ctrl + 4",   L"Mark subject");
     refRow(L"Ctrl + 5",   L"Dolly / stop");
     refRow(L"Ctrl + 6",   L"Dolly back / stop");
     refRow(L"Ctrl + 8",   L"Orbit / stop");
+    refRow(L"Ctrl + 9",   L"Look-at lock on / off");
 
 #if _DEBUG
     y += kSectionGap;
@@ -1921,6 +2102,7 @@ SIZE CreateComponents() {
     {
         int checkY = y - 30 + 5;
         CreateLabelAndCheckbox(x + kHalfWidth + kButtonGap, checkY, kHalfWidth - 20, L"Curved path", PATH_CURVED, "path_curved");
+        CheckDlgButton(g_hwnd, PATH_CURVED, true); // on by default (the user's preference)
     }
 
     CreateButton(x, y, kHalfWidth, L"Save Path...", PATH_SAVE, "path_save");
